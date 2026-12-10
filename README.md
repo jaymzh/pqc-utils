@@ -172,6 +172,21 @@ client could otherwise negotiate something weaker.
 
 The result shows as a CNSA 2.0 column, and `-v` lists each gap.
 
+## JSON output
+
+`--json` prints the results as JSON instead of a table, for feeding into
+monitoring or other tools. The output has a `results` list with one object per
+service, client or zone. Each object includes:
+
+* `verdict`, and `weak`, which is true when weak crypto counts against it
+* `weak_reasons`: each weak item, its rule, and whether config allowed it, and
+  why
+* `pq_exempt` and `opportunistic`, with the entry that matched and its reason
+* `details`, `notes`, `error` and `cnsa2`
+
+Exceptions never change `verdict`: an exempt zone is still `NOT PQ-ready`, with
+`"pq_exempt": true`.
+
 ## Customizing
 
 Settings can go in the [config file](#configuration) or on the command line.
