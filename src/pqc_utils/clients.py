@@ -362,12 +362,13 @@ def _name(table, v):
 
 
 def sigalg_weakness(name):
+    """(why, rule) or None."""
     if name.endswith("sha1"):
-        return "SHA-1 signatures"
+        return "SHA-1 signatures", "sha1-signatures"
     if name.startswith("dsa_"):
-        return "DSA signatures"
+        return "DSA signatures", "dsa"
     if name in ("ecdsa_secp256r1_sha256", "ed25519", "ecdsa_brainpoolP256r1tls13_sha256"):
-        return scan.ECC256_WHY
+        return scan.ECC256_WHY, "ecc-256"
     return None
 
 
@@ -392,26 +393,26 @@ def analyze_tls_client(res, hello, suite_names, strict_certs):
 
     # weak crypto
     for v in versions:
-        if v in ("TLSv1.1", "TLSv1.0", "SSLv3"):
-            res.add_weak(v, "deprecated protocol version (RFC 8996)")
+        w = scan.tls_version_weakness(v)
+        if w:
+            res.add_weak(v, w)
     if "TLSv1.3" not in versions:
         res.notes.append("no TLS 1.3; the lowest version offered isn't visible")
     for s in d["tls13_suites"]:
         w = scan.tls13_weakness(s)
         if w:
-            res.add_weak(s, w)
+            res.add_weak(s, *w)
     for c in d["tls12_ciphers"]:
-        for w in scan.tls12_weakness(c) if not c.startswith("0x") else []:
-            res.add_weak(c, w)
+        for why, rule in scan.tls12_weakness(c) if not c.startswith("0x") else []:
+            res.add_weak(c, why, rule)
     for g in groups:
-        if g in scan.WEAK_TLS_GROUPS:
-            res.add_weak(scan.group_name(g), scan.WEAK_TLS_GROUPS[g])
-        elif "Kyber" in g:
-            res.add_weak(g, "pre-standard Kyber draft (obsolete)")
+        w = scan.tls_group_weakness(g)
+        if w:
+            res.add_weak(scan.group_name(g), w[0], w[1], g)
     for a in sigalgs:
         w = sigalg_weakness(a)
         if w:
-            res.add_weak(a, f"accepted for server signatures: {w}")
+            res.add_weak(a, f"accepted for server signatures: {w[0]}", w[1])
 
     # verdict
     pq_shares = [g for g in shares if is_pq_group(g)]
@@ -500,9 +501,8 @@ def analyze_ssh_client(res, cfg, strict_certs):
     d["macs"] = _alglist(cfg, "macs")
 
     for a in kex:
-        w = scan.ssh_kex_weak(a)
-        if w:
-            res.add_weak(a, f"kex: {w}")
+        for why, rule in scan.ssh_kex_weak(a):
+            res.add_weak(a, f"kex: {why}", rule)
     for label, algs in (
         ("host key", hostkey),
         ("own key", pubkey),
@@ -511,15 +511,15 @@ def analyze_ssh_client(res, cfg, strict_certs):
         for a in algs:
             w = scan.ssh_sig_weak(a)
             if w:
-                res.add_weak(a, f"{label}: {w}")
+                res.add_weak(a, f"{label}: {w[0]}", w[1])
     for a in d["ciphers"]:
         w = scan.ssh_cipher_weak(a)
         if w:
-            res.add_weak(a, f"cipher: {w}")
+            res.add_weak(a, f"cipher: {w[0]}", w[1])
     for a in d["macs"]:
         w = scan.ssh_mac_weak(a)
         if w:
-            res.add_weak(a, f"MAC: {w}")
+            res.add_weak(a, f"MAC: {w[0]}", w[1])
 
     if not d["pq_kex"]:
         res.verdict = "NOT PQ-ready"

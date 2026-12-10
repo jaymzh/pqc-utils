@@ -147,20 +147,97 @@ CHAIN_RE = re.compile(
 # implicated, but RSA-3072 / P-384 are the floor, with RSA-2048 for legacy only.
 # ML-KEM hybrids that include X25519 or P-256 are fine: ML-KEM carries them.
 ECC256_WHY = "256-bit ECC, likely broken (NSA advisory, Dec 2026)"
-RSA_MIN_BITS = 3072
-WEAK_TLS_GROUPS = {
-    "x25519": ECC256_WHY,
-    "secp256r1": ECC256_WHY,
-    "brainpoolP256r1tls13": ECC256_WHY,
-    "ffdhe2048": "2048-bit finite-field DH (below 3072)",
+
+# --------------------------------------------------------------------------
+# Weak-crypto policy
+#
+# Categories have rule IDs that can be allowed wholesale. Ordered things (TLS
+# version, RSA and DH sizes) are thresholds instead. Exact algorithm names can
+# also be allowed one at a time.
+# --------------------------------------------------------------------------
+RULES = {
+    "ecc-256": "256-bit elliptic curves (P-256, X25519, Ed25519) outside a PQ hybrid",
+    "cbc": "CBC-mode ciphers, in TLS suites and SSH, whatever the MAC",
+    "tls12-dhe-kex": "finite-field DHE key exchange in TLS 1.2 (server-chosen params, Raccoon)",
+    "static-rsa-kex": "static RSA key exchange (no forward secrecy)",
+    "anon-kex": "anonymous (unauthenticated) key exchange",
+    "broken-cipher": "RC4, DES, 3DES, export-grade, NULL, Blowfish, CAST, and no cipher/MAC",
+    "uncommon-cipher": "Camellia, ARIA, SEED and IDEA (little scrutiny)",
+    "short-tag": "authentication tags of 64 bits or less (CCM_8, umac-64, -96 MACs)",
+    "sha1-signatures": "SHA-1 signatures (certificates, TLS sigalgs, ssh-rsa)",
+    "sha1-kex": "SHA-1 based SSH key exchange",
+    "hmac-sha1": "HMAC-SHA1 MACs in SSH",
+    "md5": "MD5 (HMAC-MD5, MD5 signatures)",
+    "dsa": "DSA keys and signatures",
+    "terrapin": "SSH ChaCha20/EtM offered without strict kex (CVE-2023-48795)",
+    "ssh-v1": "SSH protocol 1",
+    "kyber-draft": "pre-standard Kyber draft groups",
+}
+TLS_VERSION_ORDER = ["SSLv3", "TLSv1.0", "TLSv1.1", "TLSv1.2", "TLSv1.3"]
+TLS_MIN_VERSIONS = {"1.0": "TLSv1.0", "1.1": "TLSv1.1", "1.2": "TLSv1.2", "1.3": "TLSv1.3"}
+THRESHOLDS = {
+    "tls_min_version": ("1.2", "lowest TLS version not flagged (1.0, 1.1, 1.2 or 1.3)"),
+    "rsa_min_bits": (3072, "smallest RSA key not flagged (certificates, SSH host keys)"),
+    "dh_min_bits": (3072, "smallest finite-field DH group not flagged (ffdhe*, SSH DH groups)"),
 }
 
 
+@dataclass
+class WeakPolicy:
+    allow_rules: frozenset = frozenset()
+    allow_algorithms: frozenset = frozenset()
+    tls_min_version: str = THRESHOLDS["tls_min_version"][0]
+    rsa_min_bits: int = THRESHOLDS["rsa_min_bits"][0]
+    dh_min_bits: int = THRESHOLDS["dh_min_bits"][0]
+
+    def allowed_by(self, rule, alg):
+        """Why a weak item is allowed by config, or None if it isn't."""
+        if rule and rule in self.allow_rules:
+            return f"rule {rule}"
+        if alg and alg in self.allow_algorithms:
+            return f"algorithm {alg}"
+        return None
+
+
+POLICY = WeakPolicy()  # replaced from config/flags in main()
+
+
+def tls_version_weakness(version):
+    floor = TLS_MIN_VERSIONS[POLICY.tls_min_version]
+    order = TLS_VERSION_ORDER
+    if version not in order or order.index(version) >= order.index(floor):
+        return None
+    if order.index(version) < order.index("TLSv1.2"):
+        return "deprecated protocol version (RFC 8996)"
+    return f"below tls_min_version ({POLICY.tls_min_version})"
+
+
 def rsa_size_weakness(bits):
+    if bits >= POLICY.rsa_min_bits:
+        return None
     if bits < 2048:
         return f"RSA-{bits}: far too small"
-    if bits < RSA_MIN_BITS:
-        return f"RSA-{bits}: below {RSA_MIN_BITS} bits (acceptable for legacy only)"
+    return f"RSA-{bits}: below rsa_min_bits ({POLICY.rsa_min_bits})"
+
+
+def dh_size_weakness(bits):
+    if bits >= POLICY.dh_min_bits:
+        return None
+    return f"{bits}-bit finite-field DH: below dh_min_bits ({POLICY.dh_min_bits})"
+
+
+ECC256_TLS_GROUPS = {"x25519", "secp256r1", "brainpoolP256r1tls13"}
+
+
+def tls_group_weakness(group):
+    """(why, rule) for a standalone TLS group, or None."""
+    if group in ECC256_TLS_GROUPS:
+        return ECC256_WHY, "ecc-256"
+    m = re.fullmatch(r"ffdhe(\d+)", group)
+    if m and dh_size_weakness(int(m.group(1))):
+        return dh_size_weakness(int(m.group(1))), None
+    if "Kyber" in group:
+        return "pre-standard Kyber draft (obsolete)", "kyber-draft"
     return None
 
 
@@ -212,28 +289,33 @@ def parse_chain(output):
 
 
 def cert_weakness(c):
-    reasons = []
+    """[(why, rule, algorithm)] for one certificate in a chain."""
+    out = []
     m = re.match(r"(?:RSA|RSA-PSS)-(\d+)$", c["key"])
     if m and rsa_size_weakness(int(m.group(1))):
-        reasons.append(rsa_size_weakness(int(m.group(1))))
+        out.append((rsa_size_weakness(int(m.group(1))), None, c["key"]))
     if c["key"] in ("EC P-256", "ED25519", "EC brainpoolP256r1"):
-        reasons.append(f"{c['key']} key: {ECC256_WHY}")
+        out.append((f"{c['key']} key: {ECC256_WHY}", "ecc-256", c["key"]))
     if c["key"].startswith("DSA"):
-        reasons.append("DSA key")
+        out.append(("DSA key", "dsa", c["key"]))
     sig = c["sigalg"].lower()
-    if c["subject"] != c["issuer"] and ("sha1" in sig or "md5" in sig):
-        reasons.append(f"signed with {c['sigalg']}")
-    return reasons
+    if c["subject"] != c["issuer"]:
+        if "sha1" in sig:
+            out.append((f"signed with {c['sigalg']}", "sha1-signatures", c["sigalg"]))
+        if "md5" in sig:
+            out.append((f"signed with {c['sigalg']}", "md5", c["sigalg"]))
+    return out
 
 
 def tls13_weakness(suite):
+    """(why, rule) or None."""
     if "CCM_8" in suite:
-        return "CCM_8 has a 64-bit auth tag"
+        return "CCM_8 has a 64-bit auth tag", "short-tag"
     return None
 
 
 def tls12_weakness(name):
-    """Return the reasons an OpenSSL-named TLS<=1.2 cipher is weak.
+    """[(why, rule)] for an OpenSSL-named TLS <= 1.2 cipher suite.
 
     Acceptable: ECDHE key exchange with an AEAD (AES-GCM, ChaCha20-Poly1305,
     AES-CCM). Every CBC suite is flagged, whatever its MAC.
@@ -242,30 +324,33 @@ def tls12_weakness(name):
     t = n.split("-")
     r = []
     if "RC4" in n:
-        r.append("RC4")
+        r.append(("RC4", "broken-cipher"))
     if "CBC3" in t or "3DES" in n:
-        r.append("3DES (Sweet32)")
+        r.append(("3DES (Sweet32)", "broken-cipher"))
     elif "DES" in t:
-        r.append("single DES")
+        r.append(("single DES", "broken-cipher"))
     if "NULL" in t:
-        r.append("no encryption")
+        r.append(("no encryption", "broken-cipher"))
     if n.startswith("EXP"):
-        r.append("export-grade")
+        r.append(("export-grade", "broken-cipher"))
     if n.startswith(("ADH", "AECDH")) or "ANON" in n:
-        r.append("anonymous (unauthenticated) key exchange")
+        r.append(("anonymous (unauthenticated) key exchange", "anon-kex"))
     elif n.startswith(("DHE-", "EDH-")):
-        r.append("finite-field DHE key exchange (Raccoon, server-chosen params)")
+        r.append(("finite-field DHE key exchange (Raccoon, server-chosen params)", "tls12-dhe-kex"))
     elif not n.startswith(("ECDHE-", "PSK", "SRP", "RSA-PSK", "DHE-PSK", "ECDHE-PSK")):
-        r.append("static RSA key exchange (no forward secrecy)")
+        r.append(("static RSA key exchange (no forward secrecy)", "static-rsa-kex"))
     for c in ("CAMELLIA", "ARIA", "SEED", "IDEA"):
         if c in n:
-            r.append(f"{c} (uncommon cipher, little scrutiny)")
+            r.append((f"{c} (uncommon cipher, little scrutiny)", "uncommon-cipher"))
     aead = any(x in n for x in ("GCM", "CHACHA20", "POLY1305", "CCM"))
     if "CCM8" in n:
-        r.append("CCM_8 has a 64-bit auth tag")
-    if not aead and not any(x in r for x in ("no encryption", "RC4")):
+        r.append(("CCM_8 has a 64-bit auth tag", "short-tag"))
+    whys = [w for w, _ in r]
+    if not aead and not any(x in whys for x in ("no encryption", "RC4")):
         mac = "HMAC-MD5" if n.endswith("MD5") else "HMAC-SHA1" if n.endswith("SHA") else "HMAC-SHA2"
-        r.append(f"CBC + {mac} (padding-oracle / Lucky13 history)")
+        r.append((f"CBC + {mac} (padding-oracle / Lucky13 history)", "cbc"))
+    if n.endswith("MD5"):
+        r.append(("HMAC-MD5", "md5"))
     return r
 
 
@@ -278,18 +363,20 @@ SSH_PSEUDO_KEX = {
     "kex-strict-s-v00@openssh.com",
     "kex-strict-c-v00@openssh.com",
 }
-SSH_WEAK_KEX = {
-    "diffie-hellman-group1-sha1",
-    "diffie-hellman-group14-sha1",
-    "diffie-hellman-group-exchange-sha1",
+SSH_DH_GROUP_BITS = {
+    "diffie-hellman-group1-": 1024,
+    "diffie-hellman-group14-": 2048,
+    "diffie-hellman-group15-": 3072,
+    "diffie-hellman-group16-": 4096,
+    "diffie-hellman-group17-": 6144,
+    "diffie-hellman-group18-": 8192,
 }
-SSH_WEAK_HOSTKEY = {
-    "ssh-rsa": "ssh-rsa signs with SHA-1",
-    "ssh-rsa-cert-v01@openssh.com": "ssh-rsa cert signs with SHA-1",
-    "ssh-dss": "DSA",
-    "ssh-dss-cert-v01@openssh.com": "DSA",
+SSH_WEAK_SIG = {
+    "ssh-rsa": ("ssh-rsa signs with SHA-1", "sha1-signatures"),
+    "ssh-rsa-cert-v01@openssh.com": ("ssh-rsa cert signs with SHA-1", "sha1-signatures"),
+    "ssh-dss": ("DSA", "dsa"),
+    "ssh-dss-cert-v01@openssh.com": ("DSA", "dsa"),
 }
-SSH_WEAK_MAC_EXACT = {"none"}
 
 
 def ssh_is_pq_kex(a):
@@ -301,51 +388,56 @@ def ssh_is_pq_hostkey(a):
 
 
 def ssh_sig_weak(a):
-    """Weakness of an SSH host-key / user-key signature algorithm."""
-    if a in SSH_WEAK_HOSTKEY:
-        return SSH_WEAK_HOSTKEY[a]
+    """(why, rule) for an SSH host-key / user-key signature algorithm, or None."""
+    if a in SSH_WEAK_SIG:
+        return SSH_WEAK_SIG[a]
     if ssh_is_pq_hostkey(a):  # ML-DSA hybrids like ssh-mldsa44-ed25519 are fine
         return None
     if "ed25519" in a or "nistp256" in a:
-        return ECC256_WHY
+        return ECC256_WHY, "ecc-256"
     return None
 
 
 def ssh_kex_weak(a):
+    """[(why, rule)] for an SSH kex algorithm."""
+    out = []
     if a.startswith(("curve25519-sha256", "ecdh-sha2-nistp256")):
-        return ECC256_WHY
-    if a == "diffie-hellman-group1-sha1":
-        return "1024-bit DH with SHA-1"
-    if a in SSH_WEAK_KEX or a.endswith("-sha1") or (a.startswith("gss-") and "sha1" in a):
-        return "SHA-1 based key exchange"
-    return None
+        out.append((ECC256_WHY, "ecc-256"))
+    if a.endswith("-sha1") or (a.startswith("gss-") and "sha1" in a):
+        out.append(("SHA-1 based key exchange", "sha1-kex"))
+    for prefix, bits in SSH_DH_GROUP_BITS.items():
+        if a.startswith(prefix) and dh_size_weakness(bits):
+            out.append((dh_size_weakness(bits), None))
+    return out
 
 
 def ssh_cipher_weak(a):
+    """(why, rule) or None."""
     if a == "none":
-        return "no encryption"
+        return "no encryption", "broken-cipher"
     if a.startswith("arcfour"):
-        return "RC4"
+        return "RC4", "broken-cipher"
     if a.startswith("3des"):
-        return "3DES"
+        return "3DES", "broken-cipher"
     if a.startswith(("blowfish", "cast128")):
-        return "64-bit block cipher"
+        return "64-bit block cipher", "broken-cipher"
     if a.endswith("-cbc") or a.endswith("-cbc@openssh.com") or a == "rijndael-cbc@lysator.liu.se":
-        return "CBC mode"
+        return "CBC mode", "cbc"
     return None
 
 
 def ssh_mac_weak(a):
-    if a in SSH_WEAK_MAC_EXACT:
-        return "no MAC"
+    """(why, rule) or None."""
+    if a == "none":
+        return "no MAC", "broken-cipher"
     if "md5" in a:
-        return "HMAC-MD5"
+        return "HMAC-MD5", "md5"
     if a.endswith("-96") or "-96-" in a or a.endswith("-96@openssh.com"):
-        return "truncated 96-bit MAC"
+        return "truncated 96-bit MAC", "short-tag"
     if a.startswith("hmac-sha1"):
-        return "HMAC-SHA1"
+        return "HMAC-SHA1", "hmac-sha1"
     if a.startswith("umac-64"):
-        return "64-bit tag"
+        return "64-bit tag", "short-tag"
     return None
 
 
@@ -366,12 +458,17 @@ class Result:
     error: str = ""
     cnsa2: dict | None = None  # {"compliant": bool, "gaps": [...]}
 
-    def add_weak(self, item, why):
-        self.weak_reasons.append({"item": item, "why": why})
-        self.weak = True
+    def add_weak(self, item, why, rule=None, alg=None):
+        """Record a weak item. Returns True if it counts (isn't allowed by config)."""
+        allowed = POLICY.allowed_by(rule, alg or item)
+        self.weak_reasons.append({"item": item, "why": why, "rule": rule, "allowed": allowed})
+        if not allowed:
+            self.weak = True
+        return not allowed
 
     def weak_items(self):
-        return list(dict.fromkeys(w["item"] for w in self.weak_reasons))
+        """Weak items that count, i.e. not allowed by config."""
+        return list(dict.fromkeys(w["item"] for w in self.weak_reasons if not w["allowed"]))
 
 
 # --------------------------------------------------------------------------
@@ -442,9 +539,9 @@ def probe_certs(res, prober, local_sigalgs, tls13):
     res.details["cert_weak"] = False
     for chain in certs.values():
         for c in chain:
-            for w in cert_weakness(c):
-                res.add_weak(f"cert {cn(c['subject'])}", w)
-                res.details["cert_weak"] = True
+            for why, rule, alg in cert_weakness(c):
+                if res.add_weak(f"cert {cn(c['subject'])}", why, rule, alg):
+                    res.details["cert_weak"] = True
 
 
 def chain_fully_pq(chain):
@@ -487,15 +584,16 @@ def probe_tls(res, prober, local_groups, local_sigalgs=None, strict_certs=False)
         else:
             d["classical_groups_tls13"] = []
         for g in d["classical_groups_tls13"]:
-            if g in WEAK_TLS_GROUPS:
-                res.add_weak(group_name(g), WEAK_TLS_GROUPS[g])
+            w = tls_group_weakness(g)
+            if w:
+                res.add_weak(group_name(g), w[0], w[1], g)
         d["tls13_suites"] = [
             s for s in TLS13_SUITES if prober.handshake("-tls1_3", "-ciphersuites", s)
         ]
         for s in d["tls13_suites"]:
             w = tls13_weakness(s)
             if w:
-                res.add_weak(s, w)
+                res.add_weak(s, *w)
     else:
         d["pq_groups"], d["classical_groups_tls13"], d["tls13_suites"] = [], [], []
 
@@ -513,16 +611,21 @@ def probe_tls(res, prober, local_groups, local_sigalgs=None, strict_certs=False)
         if any(c.startswith("ECDHE-") for c in accepted) and prober.handshake(
             "-tls1_2", "-cipher", LEGACY_CIPHERS, "-groups", "x25519:secp256r1"
         ):
-            res.add_weak("TLS 1.2 ECDHE", f"key exchange over x25519/P-256: {ECC256_WHY}")
+            res.add_weak(
+                "TLS 1.2 ECDHE", f"key exchange over x25519/P-256: {ECC256_WHY}", "ecc-256"
+            )
         for c in accepted:
-            for w in tls12_weakness(c):
-                res.add_weak(c, w)
+            for why, rule in tls12_weakness(c):
+                res.add_weak(c, why, rule)
 
     for flag, name in (("-tls1_1", "TLSv1.1"), ("-tls1", "TLSv1.0")):
         if prober.handshake(flag, "-cipher", LEGACY_CIPHERS):
             versions.append(name)
-            res.add_weak(name, "deprecated protocol version (RFC 8996)")
 
+    for v in versions:
+        w = tls_version_weakness(v)
+        if w:
+            res.add_weak(v, w)
     d["versions"] = versions
     if versions:
         probe_certs(res, prober, local_sigalgs, tls13="TLSv1.3" in versions)
@@ -699,38 +802,39 @@ def probe_ssh(res, host, port, timeout, auth_probe=True):
     d["strict_kex"] = "kex-strict-s-v00@openssh.com" in k["kex"]
 
     if banner.startswith("SSH-1."):
-        res.add_weak("SSH-1", "SSH protocol 1 offered")
+        res.add_weak("SSH-1", "SSH protocol 1 offered", "ssh-v1")
     for a in kex:
-        w = ssh_kex_weak(a)
-        if w:
-            res.add_weak(a, f"kex: {w}")
+        for why, rule in ssh_kex_weak(a):
+            res.add_weak(a, f"kex: {why}", rule)
     for a in d["hostkey"]:
         w = ssh_sig_weak(a)
         if w:
-            res.add_weak(a, f"host key: {w}")
+            res.add_weak(a, f"host key: {w[0]}", w[1])
     if any(a.startswith(("rsa-sha2-", "ssh-rsa")) for a in d["hostkey"]):
         bits = ssh_rsa_host_key_bits(host, port, timeout)
         d["rsa_host_key_bits"] = bits
         w = rsa_size_weakness(bits) if bits else None
         if w:
-            res.add_weak(f"RSA-{bits} host key", w)
+            res.add_weak(f"RSA-{bits} host key", w, alg=f"RSA-{bits}")
     for a in d["user_auth_algs"] or []:
         w = ssh_sig_weak(a)
         if w:
-            res.add_weak(a, f"accepted for user keys: {w}")
+            res.add_weak(a, f"accepted for user keys: {w[0]}", w[1])
     for a in d["ciphers"]:
         w = ssh_cipher_weak(a)
         if w:
-            res.add_weak(a, f"cipher: {w}")
+            res.add_weak(a, f"cipher: {w[0]}", w[1])
     for a in d["macs"]:
         w = ssh_mac_weak(a)
         if w:
-            res.add_weak(a, f"MAC: {w}")
+            res.add_weak(a, f"MAC: {w[0]}", w[1])
     terrapin_prone = any(c == "chacha20-poly1305@openssh.com" for c in d["ciphers"]) or any(
         "-etm@" in m for m in d["macs"]
     )
     if terrapin_prone and not d["strict_kex"]:
-        res.add_weak("Terrapin", "CVE-2023-48795: ChaCha20/EtM offered without strict kex")
+        res.add_weak(
+            "Terrapin", "CVE-2023-48795: ChaCha20/EtM offered without strict kex", "terrapin"
+        )
 
     fallbacks = []
     if d["classical_kex"]:
@@ -1157,7 +1261,10 @@ def render_plain(results, verbose, color, view=HOST_VIEW):
         if r.weak_reasons:
             print("      weak:")
             for w in r.weak_reasons:
-                print(f"        - {w['item']}: {w['why']}")
+                tag = f" [{w.get('rule') or 'threshold'}]"
+                if w.get("allowed"):
+                    tag += f" (allowed by {w['allowed']})"
+                print(f"        - {w['item']}: {w['why']}{tag}")
         if r.cnsa2 and r.cnsa2["gaps"]:
             print("      CNSA 2.0 gaps:")
             for g in r.cnsa2["gaps"]:
@@ -1227,10 +1334,22 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
         parts = [g]
         if r.weak_reasons:
             w = Table(box=box.SIMPLE_HEAD, header_style="bold red", expand=True)
-            w.add_column("Weak item", style="red", no_wrap=True)
+            w.add_column("Weak item", no_wrap=True)
             w.add_column("Why", overflow="fold")
+            w.add_column("Rule", style="dim", no_wrap=True)
             for reason in r.weak_reasons:
-                w.add_row(reason["item"], reason["why"])
+                if reason.get("allowed"):
+                    w.add_row(
+                        Text(reason["item"], style="dim"),
+                        Text(f"{reason['why']} (allowed by {reason['allowed']})", style="dim"),
+                        reason.get("rule") or "threshold",
+                    )
+                else:
+                    w.add_row(
+                        Text(reason["item"], style="red"),
+                        reason["why"],
+                        reason.get("rule") or "threshold",
+                    )
             parts.append(w)
         if gaps:
             c = Table(box=box.SIMPLE_HEAD, header_style="bold red", expand=True)
@@ -1310,6 +1429,11 @@ CONFIG_KEYS = {
     "user_config": bool,
     "clients": str,
     "opportunistic_services": list,
+    "weak_crypto_allow_rules": list,
+    "weak_crypto_allow_algorithms": list,
+    "tls_min_version": (str, float),
+    "rsa_min_bits": int,
+    "dh_min_bits": int,
 }
 
 
@@ -1350,9 +1474,117 @@ def load_config(explicit=None):
     return merged
 
 
+def _as_list(v):
+    if v is None:
+        return []
+    items = v.split(",") if isinstance(v, str) else v
+    return [str(i).strip() for i in items if str(i).strip()]
+
+
+def known_algorithms():
+    """Algorithm names the scanner could report, for spotting typos."""
+    names = set(TLS13_SUITES + PQ_TLS_GROUPS + CLASSICAL_TLS_GROUPS)
+    names |= set(PQ_SIGALGS + CLASSICAL_SIGALGS + TLS_VERSION_ORDER)
+    try:
+        out = subprocess.run(
+            [OPENSSL, "ciphers", LEGACY_CIPHERS], capture_output=True, text=True
+        ).stdout
+        names |= set(out.strip().split(":"))
+    except OSError:
+        pass
+    for q in ("kex", "cipher", "mac", "key", "sig"):
+        try:
+            out = subprocess.run(["ssh", "-Q", q], capture_output=True, text=True).stdout
+            names |= set(out.split())
+        except OSError:
+            pass
+    return names
+
+
+def policy_from_args(args):
+    rules = _as_list(args.weak_crypto_allow_rules)
+    unknown = [r for r in rules if r not in RULES]
+    if unknown:
+        sys.exit(f"error: unknown weak-crypto rule(s) {', '.join(unknown)} (see `pqc-scan rules`)")
+    algs = _as_list(args.weak_crypto_allow_algorithms)
+    if algs:
+        known = known_algorithms()
+        for a in algs:
+            if a not in known:
+                print(
+                    f"warning: allowed algorithm {a!r} isn't one this scanner knows; "
+                    "check the spelling",
+                    file=sys.stderr,
+                )
+    tls_min = str(args.tls_min_version)
+    if tls_min not in TLS_MIN_VERSIONS:
+        sys.exit(f"error: tls_min_version must be one of {', '.join(TLS_MIN_VERSIONS)}")
+    for name in ("rsa_min_bits", "dh_min_bits"):
+        if getattr(args, name) <= 0:
+            sys.exit(f"error: {name} must be positive")
+    return WeakPolicy(
+        allow_rules=frozenset(rules),
+        allow_algorithms=frozenset(algs),
+        tls_min_version=tls_min,
+        rsa_min_bits=args.rsa_min_bits,
+        dh_min_bits=args.dh_min_bits,
+    )
+
+
+def cmd_rules(args):
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "rules": [
+                        {"id": r, "description": d, "allowed": r in POLICY.allow_rules}
+                        for r, d in RULES.items()
+                    ],
+                    "thresholds": {
+                        k: {"default": dflt, "current": getattr(POLICY, k), "description": d}
+                        for k, (dflt, d) in THRESHOLDS.items()
+                    },
+                    "allowed_algorithms": sorted(POLICY.allow_algorithms),
+                },
+                indent=2,
+            )
+        )
+        return
+    if HAVE_RICH:
+        con = Console(no_color=not args.color, highlight=False)
+        t = Table(title="weak-crypto rules", box=box.ROUNDED, title_justify="left")
+        t.add_column("Rule", style="cyan", no_wrap=True)
+        t.add_column("Covers", overflow="fold")
+        t.add_column("Status", no_wrap=True)
+        for r, d in RULES.items():
+            allowed = r in POLICY.allow_rules
+            t.add_row(r, d, Text("allowed", "yellow") if allowed else Text("flagged", "red"))
+        con.print(t)
+        t = Table(title="thresholds", box=box.ROUNDED, title_justify="left")
+        t.add_column("Setting", style="cyan", no_wrap=True)
+        t.add_column("Means", overflow="fold")
+        t.add_column("Default", no_wrap=True)
+        t.add_column("Current", no_wrap=True)
+        for k, (dflt, d) in THRESHOLDS.items():
+            cur = getattr(POLICY, k)
+            t.add_row(k, d, str(dflt), Text(str(cur), "yellow" if str(cur) != str(dflt) else ""))
+        con.print(t)
+        if POLICY.allow_algorithms:
+            con.print("allowed algorithms: " + ", ".join(sorted(POLICY.allow_algorithms)))
+        return
+    for r, d in RULES.items():
+        print(f"  {r:<18} {'allowed' if r in POLICY.allow_rules else 'flagged':<8} {d}")
+    print()
+    for k, (dflt, d) in THRESHOLDS.items():
+        print(f"  {k:<18} {getattr(POLICY, k)!s:<8} {d} (default {dflt})")
+    if POLICY.allow_algorithms:
+        print("\n  allowed algorithms: " + ", ".join(sorted(POLICY.allow_algorithms)))
+
+
 MODES_EPILOG = """modes:
   host           scan the TCP services on one host (pqc-scan host --help)
   local-clients  check this machine's TLS and SSH clients (pqc-scan local-clients --help)
+  rules          list the weak-crypto rule IDs and thresholds
 """
 
 
@@ -1368,6 +1600,42 @@ def build_parser(config=None):
     common.add_argument("--json", action="store_true", help="JSON output")
     common.add_argument("--color", action=argparse.BooleanOptionalAction, default=True)
     common.add_argument("--openssl", default="openssl", help="path to openssl binary")
+    wc = common.add_argument_group(
+        "weak crypto policy", "what counts as weak crypto (see `pqc-scan rules`)"
+    )
+    wc.add_argument(
+        "--allow-rules",
+        dest="weak_crypto_allow_rules",
+        metavar="RULES",
+        default=[],
+        help="rule IDs not to flag, e.g. ecc-256,cbc (replaces weak_crypto_allow_rules)",
+    )
+    wc.add_argument(
+        "--allow-algorithms",
+        dest="weak_crypto_allow_algorithms",
+        metavar="ALGS",
+        default=[],
+        help="exact algorithm names not to flag, e.g. hmac-sha1-etm@openssh.com "
+        "(replaces weak_crypto_allow_algorithms)",
+    )
+    wc.add_argument(
+        "--tls-min-version",
+        choices=list(TLS_MIN_VERSIONS),
+        default=THRESHOLDS["tls_min_version"][0],
+        help="lowest TLS version not flagged (default: %(default)s)",
+    )
+    wc.add_argument(
+        "--rsa-min-bits",
+        type=int,
+        default=THRESHOLDS["rsa_min_bits"][0],
+        help="smallest RSA key not flagged (default: %(default)s)",
+    )
+    wc.add_argument(
+        "--dh-min-bits",
+        type=int,
+        default=THRESHOLDS["dh_min_bits"][0],
+        help="smallest finite-field DH group not flagged (default: %(default)s)",
+    )
 
     ap = argparse.ArgumentParser(
         prog="pqc-scan",
@@ -1476,10 +1744,19 @@ def build_parser(config=None):
     )
     lc.add_argument("-t", "--timeout", type=float, default=10.0, help="per-client timeout")
 
+    rl = sub.add_parser(
+        "rules",
+        parents=[common],
+        help="list the weak-crypto rule IDs and thresholds",
+        description="List the weak-crypto rule IDs and thresholds, and the current "
+        "settings after the config file and flags.",
+        allow_abbrev=False,
+    )
+
     # Defaults on the top-level parser don't reach subcommand options.
     if config:
-        h.set_defaults(**config)
-        lc.set_defaults(**config)
+        for p in (h, lc, rl):
+            p.set_defaults(**config)
     return ap
 
 
@@ -1488,7 +1765,12 @@ def main(argv=None):
     pre.add_argument("--config")
     known, _ = pre.parse_known_args(argv)
     args = build_parser(load_config(known.config)).parse_args(argv)
-    if args.mode == "host":
+    global POLICY, OPENSSL
+    OPENSSL = args.openssl
+    POLICY = policy_from_args(args)
+    if args.mode == "rules":
+        cmd_rules(args)
+    elif args.mode == "host":
         cmd_host(args)
     elif args.mode == "local-clients":
         from pqc_utils.clients import cmd_local_clients

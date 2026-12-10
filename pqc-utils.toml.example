@@ -28,6 +28,17 @@
 # Setting this replaces the default; use [] to treat every service strictly.
 # opportunistic_services = [25]
 
+# What counts as weak crypto. `pqc-scan rules` lists the rule IDs and shows
+# the current settings.
+#   Thresholds, for ordered things; at or above isn't flagged:
+# tls_min_version = "1.2"
+# rsa_min_bits = 3072
+# dh_min_bits = 3072
+#   Whole categories not to flag:
+# weak_crypto_allow_rules = ["ecc-256"]
+#   Exact algorithms not to flag:
+# weak_crypto_allow_algorithms = ["hmac-sha1-etm@openssh.com"]
+
 # ports = "22,443,993"
 # timeout = 8.0
 # jobs = 8
