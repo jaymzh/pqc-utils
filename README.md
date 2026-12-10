@@ -17,6 +17,8 @@ signatures, and whether it still accepts weak cryptography:
 | `pqc-scan domain <zone>` | a zone's DNSSEC |
 | `pqc-scan rules` | lists the weak-crypto rules and the current settings |
 
+## Overview
+
 ```sh
 pip install .
 
@@ -28,6 +30,23 @@ pqc-scan domain example.com
 
 `-v` adds details for each result: algorithms offered, certificate chains, and
 why each weak item was flagged. `--json` gives machine-readable output.
+
+A `host` scan looks like this:
+
+![host scan](images/host-scan.png)
+
+And with `-v`, this is examples of details for SSH and HTTPS:
+
+![ssh details](images/ssh-detail.png)
+![https details](images/https-detail.png)
+
+And a `local-clients` scan:
+
+![local client scan](images/client-scan.png)
+
+And a `domain` scan, with detail:
+
+![domain scan](images/domain-scan-with-detail.png)
 
 ## Verdicts
 
