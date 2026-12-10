@@ -33,7 +33,23 @@ def test_tls12_good(cipher):
 )
 def test_tls12_weak(cipher, needle):
     reasons = scan.tls12_weakness(cipher)
-    assert any(needle in r for r in reasons), reasons
+    assert any(needle in why for why, _ in reasons), reasons
+
+
+@pytest.mark.parametrize(
+    "cipher, rule",
+    [
+        ("AES128-GCM-SHA256", "static-rsa-kex"),
+        ("DHE-RSA-AES256-GCM-SHA384", "tls12-dhe-kex"),
+        ("ECDHE-RSA-AES128-SHA", "cbc"),
+        ("ECDHE-RSA-DES-CBC3-SHA", "broken-cipher"),
+        ("ADH-AES128-SHA", "anon-kex"),
+        ("ECDHE-ECDSA-AES128-CCM8", "short-tag"),
+        ("ECDHE-ARIA128-GCM-SHA256", "uncommon-cipher"),
+    ],
+)
+def test_tls12_rules(cipher, rule):
+    assert rule in [r for _, r in scan.tls12_weakness(cipher)]
 
 
 def test_tls13_suites():
@@ -55,12 +71,14 @@ def test_ssh_pq_kex(alg, pq):
 
 
 def test_ssh_weak_algs():
-    assert "1024-bit" in scan.ssh_kex_weak("diffie-hellman-group1-sha1")
-    assert scan.ssh_kex_weak("diffie-hellman-group14-sha1")
-    assert scan.ssh_kex_weak("curve25519-sha256")
-    assert scan.ssh_kex_weak("ecdh-sha2-nistp256")
-    assert scan.ssh_kex_weak("ecdh-sha2-nistp384") is None
-    assert scan.ssh_kex_weak("mlkem768x25519-sha256") is None
+    rules = lambda a: {r for _, r in scan.ssh_kex_weak(a)}  # noqa: E731
+    assert rules("diffie-hellman-group1-sha1") == {"sha1-kex", None}  # None: DH size
+    assert rules("diffie-hellman-group14-sha256") == {None}  # 2048-bit < dh_min_bits
+    assert rules("diffie-hellman-group16-sha512") == set()
+    assert rules("curve25519-sha256") == {"ecc-256"}
+    assert rules("ecdh-sha2-nistp256") == {"ecc-256"}
+    assert scan.ssh_kex_weak("ecdh-sha2-nistp384") == []
+    assert scan.ssh_kex_weak("mlkem768x25519-sha256") == []
     assert scan.ssh_cipher_weak("aes128-cbc")
     assert scan.ssh_cipher_weak("3des-cbc")
     assert scan.ssh_cipher_weak("aes256-gcm@openssh.com") is None
@@ -71,6 +89,9 @@ def test_ssh_weak_algs():
     assert scan.ssh_mac_weak("hmac-sha1-etm@openssh.com")
     assert scan.ssh_mac_weak("umac-64-etm@openssh.com")
     assert scan.ssh_mac_weak("umac-128-etm@openssh.com") is None
+    assert scan.ssh_mac_weak("hmac-sha1")[1] == "hmac-sha1"
+    assert scan.ssh_mac_weak("umac-64-etm@openssh.com")[1] == "short-tag"
+    assert scan.ssh_cipher_weak("aes128-cbc")[1] == "cbc"
 
 
 def test_parse_ports():
@@ -96,10 +117,10 @@ def test_parse_chain():
     assert [c["key"] for c in chain] == ["EC P-256", "RSA-1024"]
     assert chain[0]["not_after"] == "2027-01-26"
     assert scan.cn(chain[1]["subject"]) == "EX2"
-    assert [w.split(":")[0] for w in scan.cert_weakness(chain[0])] == ["EC P-256 key"]
+    assert [rule for _, rule, _ in scan.cert_weakness(chain[0])] == ["ecc-256"]
     assert scan.cert_weakness(chain[1]) == [
-        "RSA-1024: far too small",
-        "signed with sha1WithRSAEncryption",
+        ("RSA-1024: far too small", None, "RSA-1024"),
+        ("signed with sha1WithRSAEncryption", "sha1-signatures", "sha1WithRSAEncryption"),
     ]
 
 

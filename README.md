@@ -26,7 +26,7 @@ Filippo Valsorda considers weak:
   and user keys. ML-KEM hybrids such as `X25519MLKEM768` and
   `mlkem768x25519-sha256` are fine, because ML-KEM carries their security.
 * **Small keys:** RSA below 3072 bits in certificates or SSH host keys, and
-  `ffdhe2048`.
+  finite-field DH groups below 3072 bits (`ffdhe2048`, SSH `group14`).
 * **Terrapin:** SSH servers open to it are flagged.
 
 AES-128 isn't flagged: Grover's algorithm doesn't make it practically
@@ -81,8 +81,9 @@ first.
 
 ### Usage
 
-The first argument is the mode. For now there's one, `host`, which scans the
-TCP services on a hostname or IP address.
+The first argument is the mode: `host` scans the TCP services on a hostname or
+IP address, `local-clients` checks this machine's clients (see below), and
+`rules` lists the weak-crypto rules and thresholds.
 
 ```sh
 pip install .            # or: pip install -r requirements.txt && ./bin/pqc-scan ...
@@ -98,6 +99,34 @@ pqc-scan host 192.0.2.10 --cnsa2 -v
 Ports expected to be plaintext, like 80, are skipped. Services found to be
 plaintext are left out of the report. Use `--include-plaintext-ports` to
 include both.
+
+### Customizing weak crypto
+
+Three kinds of setting change what counts as weak, either in the config file
+or on the command line:
+
+* **Thresholds**, for anything ordered: `tls_min_version` (default `1.2`),
+  `rsa_min_bits` (`3072`) and `dh_min_bits` (`3072`). Anything at or above the
+  threshold isn't flagged.
+* **Rules**, for whole categories: `weak_crypto_allow_rules`, e.g. `ecc-256` or
+  `cbc`. `pqc-scan rules` lists them all, with the current settings.
+* **Algorithms**, for one exact item: `weak_crypto_allow_algorithms`, e.g.
+  `hmac-sha1-etm@openssh.com` or `ECDHE-RSA-AES128-SHA`.
+
+```toml
+[pqc-scan]
+tls_min_version = "1.1"     # TLS 1.1 is fine, TLS 1.0 still flagged
+rsa_min_bits = 2048         # RSA-2048 is fine, RSA-1024 still flagged
+weak_crypto_allow_rules = ["ecc-256"]
+weak_crypto_allow_algorithms = ["hmac-sha1-etm@openssh.com"]
+```
+
+The flags are `--tls-min-version`, `--rsa-min-bits`, `--dh-min-bits`,
+`--allow-rules` and `--allow-algorithms`. As with other settings, a flag
+replaces the config file's value. Allowed items no longer count as weak, but
+`-v` still lists them, marked with the rule or algorithm that allowed them. An
+unknown rule ID is an error. An unrecognized algorithm name gets a warning,
+since it may be a typo.
 
 ### Opportunistic services
 
