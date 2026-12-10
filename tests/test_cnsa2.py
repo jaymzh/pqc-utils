@@ -72,6 +72,11 @@ def test_ssh_compliant():
     assert scan.cnsa2_ssh_gaps(GOOD_SSH) == []
 
 
+def test_ssh_mldsa87_p384_hybrid_compliant():
+    d = dict(GOOD_SSH, hostkey=["ssh-mldsa87-p384"], user_auth_algs=["ssh-mldsa87-p384"])
+    assert scan.cnsa2_ssh_gaps(d) == []
+
+
 def test_ssh_hybrid_ed25519_hostkey_fails():
     d = dict(GOOD_SSH, hostkey=["ssh-mldsa44-ed25519"], user_auth_algs=None)
     gaps = " | ".join(scan.cnsa2_ssh_gaps(d))

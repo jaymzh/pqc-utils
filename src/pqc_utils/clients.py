@@ -529,6 +529,14 @@ def analyze_ssh_client(res, cfg, strict_certs):
             f"PQ kex offered but {kex[0]} is preferred, so it wins against any "
             "server that supports both"
         )
+    elif not d["pq_hostkey"] or not d["pq_user_auth_algs"]:
+        res.verdict = "NOT PQ-ready"
+        missing = []
+        if not d["pq_hostkey"]:
+            missing.append("no PQ host keys accepted")
+        if not d["pq_user_auth_algs"]:
+            missing.append("no PQ user keys offered")
+        res.notes.append("missing: " + "; ".join(missing))
     else:
         why = []
         if d["classical_kex"]:

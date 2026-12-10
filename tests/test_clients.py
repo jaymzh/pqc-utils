@@ -155,6 +155,18 @@ def test_ssh_client_weak():
     assert {"curve25519-sha256", "ssh-ed25519", "ssh-rsa"} <= set(res.weak_items())
 
 
+def test_ssh_client_no_pq_host_keys_not_ready():
+    res = ssh_analyze(ssh_cfg("mlkem768x25519-sha256", hostkey="rsa-sha2-512"))
+    assert res.verdict == "NOT PQ-ready"
+    assert any("no PQ host keys" in n for n in res.notes)
+
+
+def test_ssh_client_no_pq_user_keys_not_ready():
+    res = ssh_analyze(ssh_cfg("mlkem768x25519-sha256", pubkey="rsa-sha2-512"))
+    assert res.verdict == "NOT PQ-ready"
+    assert any("no PQ user keys" in n for n in res.notes)
+
+
 def test_capture_real_python_client():
     """End to end: capture what this Python's ssl module actually sends."""
     env = clients.client_env(user_config=False, home="/nonexistent")
