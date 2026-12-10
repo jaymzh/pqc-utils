@@ -1,0 +1,1503 @@
+"""
+pqc-scan: probe the TCP services on a host and report post-quantum readiness.
+
+TLS services (direct or STARTTLS) are probed with `openssl s_client`, which
+must be OpenSSL >= 3.5 (for ML-KEM and ML-DSA). SSH is probed by reading the
+server's KEXINIT, plus the local ssh client and ssh-keyscan for the accepted
+user-key algorithms and the RSA host key size.
+
+Verdicts:
+  PQ-hardened   PQ only: TLS 1.3 with PQ key exchange only; SSH with PQ kex,
+                host keys and user keys only
+  PQ-ready      PQ supported, but classical fallbacks accepted
+  NOT PQ-ready  no PQ key exchange
+
+"weak crypto allowed!" is added when a service accepts legacy crypto (CBC,
+static RSA, SHA-1, ...), 256-bit elliptic curves (P-256, X25519, Ed25519; see
+https://words.filippo.io/nsa-advisory/), or RSA below 3072 bits.
+
+Limitations: TCP only (no QUIC/DTLS). Only weak ciphers the local OpenSSL can
+still offer are detected (RC4, 3DES etc. are usually compiled out). Without
+--sni, servers that need SNI may answer with a default vhost.
+"""
+
+import argparse
+import base64
+import concurrent.futures as cf
+import datetime
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tomllib
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass, field
+
+try:
+    from rich import box
+    from rich.console import Console, Group
+    from rich.panel import Panel
+    from rich.table import Table
+    from rich.text import Text
+
+    HAVE_RICH = True
+except ImportError:  # fall back to plain text output
+    HAVE_RICH = False
+
+OPENSSL = "openssl"
+
+# --------------------------------------------------------------------------
+# Service map: port -> (label, kind, starttls-proto)
+#   kind: "tls" (TLS from the first byte), "starttls", "ssh", "sniff"
+# --------------------------------------------------------------------------
+SERVICES = {
+    21: ("ftp", "starttls", "ftp"),
+    22: ("ssh", "ssh", None),
+    25: ("smtp", "starttls", "smtp"),
+    80: ("http", "plaintext", None),
+    110: ("pop3", "starttls", "pop3"),
+    143: ("imap", "starttls", "imap"),
+    389: ("ldap", "starttls", "ldap"),
+    443: ("https", "tls", None),
+    465: ("smtps", "tls", None),
+    587: ("submission", "starttls", "smtp"),
+    636: ("ldaps", "tls", None),
+    853: ("dns-over-tls", "tls", None),
+    990: ("ftps", "tls", None),
+    993: ("imaps", "tls", None),
+    995: ("pop3s", "tls", None),
+    2222: ("ssh-alt", "ssh", None),
+    3306: ("mysql", "starttls", "mysql"),
+    4190: ("sieve", "starttls", "sieve"),
+    5222: ("xmpp-client", "starttls", "xmpp"),
+    5269: ("xmpp-server", "starttls", "xmpp-server"),
+    5432: ("postgres", "starttls", "postgres"),
+    5986: ("winrm-https", "tls", None),
+    6443: ("k8s-api", "tls", None),
+    6697: ("ircs", "tls", None),
+    8000: ("http-alt", "sniff", None),
+    8080: ("http-alt", "sniff", None),
+    8443: ("https-alt", "tls", None),
+    8883: ("mqtts", "tls", None),
+    9443: ("https-alt", "tls", None),
+}
+
+# --------------------------------------------------------------------------
+# TLS tables
+# --------------------------------------------------------------------------
+PQ_TLS_GROUPS = [
+    "X25519MLKEM768",
+    "SecP256r1MLKEM768",
+    "SecP384r1MLKEM1024",
+    "MLKEM768",
+    "MLKEM1024",
+    "MLKEM512",
+]
+CLASSICAL_TLS_GROUPS = [
+    "x25519",
+    "secp256r1",
+    "secp384r1",
+    "secp521r1",
+    "x448",
+    "brainpoolP256r1tls13",
+    "brainpoolP384r1tls13",
+    "brainpoolP512r1tls13",
+    "ffdhe2048",
+    "ffdhe3072",
+    "ffdhe4096",
+    "ffdhe6144",
+    "ffdhe8192",
+]
+TLS13_SUITES = [
+    "TLS_AES_128_GCM_SHA256",
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_CHACHA20_POLY1305_SHA256",
+    "TLS_AES_128_CCM_SHA256",
+    "TLS_AES_128_CCM_8_SHA256",
+]
+LEGACY_CIPHERS = "ALL:COMPLEMENTOFALL:@SECLEVEL=0"
+
+
+PQ_SIGALGS = ["mldsa44", "mldsa65", "mldsa87"]
+CLASSICAL_SIGALGS = [
+    "ecdsa_secp256r1_sha256", "ecdsa_secp384r1_sha384", "ecdsa_secp521r1_sha512",
+    "ed25519", "ed448",
+    "ecdsa_brainpoolP256r1tls13_sha256", "ecdsa_brainpoolP384r1tls13_sha384",
+    "ecdsa_brainpoolP512r1tls13_sha512",
+    "rsa_pss_rsae_sha256", "rsa_pss_rsae_sha384", "rsa_pss_rsae_sha512",
+    "rsa_pss_pss_sha256", "rsa_pss_pss_sha384", "rsa_pss_pss_sha512",
+    "rsa_pkcs1_sha256", "rsa_pkcs1_sha384", "rsa_pkcs1_sha512",
+    "rsa_pkcs1_sha224", "ecdsa_sha224", "rsa_pkcs1_sha1", "ecdsa_sha1",
+]  # fmt: skip
+CURVES = {"prime256v1": "P-256", "secp384r1": "P-384", "secp521r1": "P-521"}
+CHAIN_RE = re.compile(
+    r"^\s*(\d+) s:(.*)\n\s+i:(.*)\n\s+a:PKEY: ([^;]*); sigalg: (.*)\n"
+    r"\s+v:NotBefore: (.*); NotAfter: (.*)$",
+    re.M,
+)
+
+
+# Filippo Valsorda's reading of the Dec 2026 NSA advisory
+# (https://words.filippo.io/nsa-advisory/): 256-bit elliptic curves (P-256,
+# X25519, Ed25519) are likely broken or much weaker than thought. RSA isn't
+# implicated, but RSA-3072 / P-384 are the floor, with RSA-2048 for legacy only.
+# ML-KEM hybrids that include X25519 or P-256 are fine: ML-KEM carries them.
+ECC256_WHY = "256-bit ECC, likely broken (NSA advisory, Dec 2026)"
+RSA_MIN_BITS = 3072
+WEAK_TLS_GROUPS = {
+    "x25519": ECC256_WHY,
+    "secp256r1": ECC256_WHY,
+    "brainpoolP256r1tls13": ECC256_WHY,
+    "ffdhe2048": "2048-bit finite-field DH (below 3072)",
+}
+
+
+def rsa_size_weakness(bits):
+    if bits < 2048:
+        return f"RSA-{bits}: far too small"
+    if bits < RSA_MIN_BITS:
+        return f"RSA-{bits}: below {RSA_MIN_BITS} bits (acceptable for legacy only)"
+    return None
+
+
+def is_pq_sig(name):
+    n = name.upper().replace("-", "").replace("_", "")
+    return any(x in n for x in ("MLDSA", "SLHDSA", "FNDSA", "FALCON", "SPHINCS"))
+
+
+def short_key(desc):
+    """'EC, (prime256v1)' -> 'EC P-256', 'RSA, 2048 (bit)' -> 'RSA-2048'."""
+    parts = [p.strip() for p in desc.split(",")]
+    alg = parts[0]
+    rest = parts[1] if len(parts) > 1 else ""
+    if alg == "EC":
+        curve = rest.strip("()")
+        return f"EC {CURVES.get(curve, curve)}"
+    m = re.match(r"(\d+) \(bit\)", rest)
+    if alg in ("RSA", "RSA-PSS", "DSA") and m:
+        return f"{alg}-{m.group(1)}"
+    return alg
+
+
+def cn(dn):
+    m = re.search(r"CN\s*=\s*([^,/]+)", dn)
+    return m.group(1).strip() if m else dn.strip()
+
+
+def short_date(s):
+    try:
+        d = datetime.datetime.strptime(" ".join(s.split()), "%b %d %H:%M:%S %Y %Z")
+        return d.strftime("%Y-%m-%d")
+    except ValueError:
+        return s.strip()
+
+
+def parse_chain(output):
+    chain = []
+    for m in CHAIN_RE.finditer(output):
+        chain.append(
+            {
+                "subject": m.group(2).strip(),
+                "issuer": m.group(3).strip(),
+                "key": short_key(m.group(4)),
+                "sigalg": m.group(5).strip(),
+                "not_after": short_date(m.group(7)),
+            }
+        )
+    return chain
+
+
+def cert_weakness(c):
+    reasons = []
+    m = re.match(r"(?:RSA|RSA-PSS)-(\d+)$", c["key"])
+    if m and rsa_size_weakness(int(m.group(1))):
+        reasons.append(rsa_size_weakness(int(m.group(1))))
+    if c["key"] in ("EC P-256", "ED25519", "EC brainpoolP256r1"):
+        reasons.append(f"{c['key']} key: {ECC256_WHY}")
+    if c["key"].startswith("DSA"):
+        reasons.append("DSA key")
+    sig = c["sigalg"].lower()
+    if c["subject"] != c["issuer"] and ("sha1" in sig or "md5" in sig):
+        reasons.append(f"signed with {c['sigalg']}")
+    return reasons
+
+
+def tls13_weakness(suite):
+    if "CCM_8" in suite:
+        return "CCM_8 has a 64-bit auth tag"
+    return None
+
+
+def tls12_weakness(name):
+    """Return the reasons an OpenSSL-named TLS<=1.2 cipher is weak.
+
+    Acceptable: ECDHE key exchange with an AEAD (AES-GCM, ChaCha20-Poly1305,
+    AES-CCM). Every CBC suite is flagged, whatever its MAC.
+    """
+    n = name.upper()
+    t = n.split("-")
+    r = []
+    if "RC4" in n:
+        r.append("RC4")
+    if "CBC3" in t or "3DES" in n:
+        r.append("3DES (Sweet32)")
+    elif "DES" in t:
+        r.append("single DES")
+    if "NULL" in t:
+        r.append("no encryption")
+    if n.startswith("EXP"):
+        r.append("export-grade")
+    if n.startswith(("ADH", "AECDH")) or "ANON" in n:
+        r.append("anonymous (unauthenticated) key exchange")
+    elif n.startswith(("DHE-", "EDH-")):
+        r.append("finite-field DHE key exchange (Raccoon, server-chosen params)")
+    elif not n.startswith(("ECDHE-", "PSK", "SRP", "RSA-PSK", "DHE-PSK", "ECDHE-PSK")):
+        r.append("static RSA key exchange (no forward secrecy)")
+    for c in ("CAMELLIA", "ARIA", "SEED", "IDEA"):
+        if c in n:
+            r.append(f"{c} (uncommon cipher, little scrutiny)")
+    aead = any(x in n for x in ("GCM", "CHACHA20", "POLY1305", "CCM"))
+    if "CCM8" in n:
+        r.append("CCM_8 has a 64-bit auth tag")
+    if not aead and not any(x in r for x in ("no encryption", "RC4")):
+        mac = "HMAC-MD5" if n.endswith("MD5") else "HMAC-SHA1" if n.endswith("SHA") else "HMAC-SHA2"
+        r.append(f"CBC + {mac} (padding-oracle / Lucky13 history)")
+    return r
+
+
+# --------------------------------------------------------------------------
+# SSH tables
+# --------------------------------------------------------------------------
+SSH_PSEUDO_KEX = {
+    "ext-info-s",
+    "ext-info-c",
+    "kex-strict-s-v00@openssh.com",
+    "kex-strict-c-v00@openssh.com",
+}
+SSH_WEAK_KEX = {
+    "diffie-hellman-group1-sha1",
+    "diffie-hellman-group14-sha1",
+    "diffie-hellman-group-exchange-sha1",
+}
+SSH_WEAK_HOSTKEY = {
+    "ssh-rsa": "ssh-rsa signs with SHA-1",
+    "ssh-rsa-cert-v01@openssh.com": "ssh-rsa cert signs with SHA-1",
+    "ssh-dss": "DSA",
+    "ssh-dss-cert-v01@openssh.com": "DSA",
+}
+SSH_WEAK_MAC_EXACT = {"none"}
+
+
+def ssh_is_pq_kex(a):
+    return any(x in a for x in ("mlkem", "sntrup", "kyber", "frodokem"))
+
+
+def ssh_is_pq_hostkey(a):
+    return any(x in a for x in ("mldsa", "ml-dsa", "slh-dsa", "falcon", "sphincs"))
+
+
+def ssh_sig_weak(a):
+    """Weakness of an SSH host-key / user-key signature algorithm."""
+    if a in SSH_WEAK_HOSTKEY:
+        return SSH_WEAK_HOSTKEY[a]
+    if ssh_is_pq_hostkey(a):  # ML-DSA hybrids like ssh-mldsa44-ed25519 are fine
+        return None
+    if "ed25519" in a or "nistp256" in a:
+        return ECC256_WHY
+    return None
+
+
+def ssh_kex_weak(a):
+    if a.startswith(("curve25519-sha256", "ecdh-sha2-nistp256")):
+        return ECC256_WHY
+    if a == "diffie-hellman-group1-sha1":
+        return "1024-bit DH with SHA-1"
+    if a in SSH_WEAK_KEX or a.endswith("-sha1") or (a.startswith("gss-") and "sha1" in a):
+        return "SHA-1 based key exchange"
+    return None
+
+
+def ssh_cipher_weak(a):
+    if a == "none":
+        return "no encryption"
+    if a.startswith("arcfour"):
+        return "RC4"
+    if a.startswith("3des"):
+        return "3DES"
+    if a.startswith(("blowfish", "cast128")):
+        return "64-bit block cipher"
+    if a.endswith("-cbc") or a.endswith("-cbc@openssh.com") or a == "rijndael-cbc@lysator.liu.se":
+        return "CBC mode"
+    return None
+
+
+def ssh_mac_weak(a):
+    if a in SSH_WEAK_MAC_EXACT:
+        return "no MAC"
+    if "md5" in a:
+        return "HMAC-MD5"
+    if a.endswith("-96") or "-96-" in a or a.endswith("-96@openssh.com"):
+        return "truncated 96-bit MAC"
+    if a.startswith("hmac-sha1"):
+        return "HMAC-SHA1"
+    if a.startswith("umac-64"):
+        return "64-bit tag"
+    return None
+
+
+# --------------------------------------------------------------------------
+# Result model
+# --------------------------------------------------------------------------
+@dataclass
+class Result:
+    port: int | None = None
+    service: str = ""
+    protocol: str = "?"  # tls, starttls/<proto>, ssh, plaintext, unknown
+    verdict: str = "UNKNOWN"
+    weak: bool = False
+    weak_reasons: list = field(default_factory=list)
+    details: dict = field(default_factory=dict)
+    notes: list = field(default_factory=list)
+    error: str = ""
+    cnsa2: dict | None = None  # {"compliant": bool, "gaps": [...]}
+
+    def add_weak(self, item, why):
+        self.weak_reasons.append({"item": item, "why": why})
+        self.weak = True
+
+    def weak_items(self):
+        return list(dict.fromkeys(w["item"] for w in self.weak_reasons))
+
+
+# --------------------------------------------------------------------------
+# TLS probing via openssl s_client
+# --------------------------------------------------------------------------
+class TLSProber:
+    def __init__(self, host, port, starttls, sni, timeout, xmpphost):
+        self.host, self.port = host, port
+        self.starttls, self.sni, self.timeout = starttls, sni, timeout
+        self.xmpphost = xmpphost
+        self.handshakes = 0
+        self.last_output = ""
+
+    def _connect_str(self):
+        h = f"[{self.host}]" if ":" in self.host else self.host
+        return f"{h}:{self.port}"
+
+    def handshake(self, *extra):
+        """Return (protocol, cipher) on a successful handshake, otherwise None."""
+        cmd = [OPENSSL, "s_client", "-connect", self._connect_str()]
+        cmd += ["-servername", self.sni] if self.sni else ["-noservername"]
+        if self.starttls:
+            cmd += ["-starttls", self.starttls]
+            if self.starttls.startswith("xmpp"):
+                cmd += ["-xmpphost", self.xmpphost]
+        cmd += list(extra)
+        self.handshakes += 1
+        try:
+            p = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=self.timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+        self.last_output = p.stdout
+        m = re.search(r"^New, (\S+), Cipher is (\S+)", p.stdout, re.M)
+        if not m or m.group(2) == "(NONE)":
+            return None
+        return m.group(1), m.group(2)
+
+
+def probe_certs(res, prober, local_sigalgs, tls13):
+    """Ask for a PQ-signed and a classically-signed certificate separately.
+
+    A server can hold both and pick by the client's signature_algorithms.
+    Each chain is filed by its leaf key type, not by which probe returned it.
+    """
+    base = ["-tls1_3"] if tls13 else ["-tls1_2", "-cipher", LEGACY_CIPHERS]
+    certs = {}
+    probes = [CLASSICAL_SIGALGS]
+    if tls13:  # ML-DSA is TLS 1.3 only
+        probes.insert(0, PQ_SIGALGS)
+    for algs in probes:
+        if local_sigalgs is not None:
+            algs = [a for a in algs if a in local_sigalgs]
+        if not algs or not prober.handshake(*base, "-sigalgs", ":".join(algs)):
+            continue
+        chain = parse_chain(prober.last_output)
+        if chain:
+            certs["pq" if is_pq_sig(chain[0]["key"]) else "classical"] = chain
+    res.details["pq_cert"] = certs.get("pq")
+    res.details["classical_cert"] = certs.get("classical")
+
+    res.details["cert_weak"] = False
+    for chain in certs.values():
+        for c in chain:
+            for w in cert_weakness(c):
+                res.add_weak(f"cert {cn(c['subject'])}", w)
+                res.details["cert_weak"] = True
+
+
+def chain_fully_pq(chain):
+    """Every key is PQ, and every CA signature (not a root's self-signature) is PQ."""
+    return all(is_pq_sig(c["key"]) for c in chain) and all(
+        is_pq_sig(c["sigalg"]) for c in chain if c["subject"] != c["issuer"]
+    )
+
+
+def cert_fallbacks(d, strict_certs):
+    """Reasons the certificates keep a service from being PQ-hardened."""
+    pq, classical = d.get("pq_cert"), d.get("classical_cert")
+    if not strict_certs:
+        return ["weak certificate chain"] if d.get("cert_weak") else []
+    why = []
+    if not pq:
+        why.append("no PQ certificate (--strict-tls-certs)")
+    elif not chain_fully_pq(pq):
+        why.append("PQ certificate chain has classical keys or signatures (--strict-tls-certs)")
+    if classical:
+        why.append("classical certificate also offered (--strict-tls-certs)")
+    return why
+
+
+def probe_tls(res, prober, local_groups, local_sigalgs=None, strict_certs=False):
+    d = res.details
+    versions = []
+
+    # TLS 1.3
+    if prober.handshake("-tls1_3"):
+        versions.append("TLSv1.3")
+        pq = [g for g in PQ_TLS_GROUPS if g in local_groups]
+        cl = [g for g in CLASSICAL_TLS_GROUPS if g in local_groups]
+        d["pq_groups"] = [g for g in pq if prober.handshake("-tls1_3", "-groups", g)]
+        # Skip the per-group probes if no classical group works at all.
+        if prober.handshake("-tls1_3", "-groups", ":".join(cl)):
+            d["classical_groups_tls13"] = [
+                g for g in cl if prober.handshake("-tls1_3", "-groups", g)
+            ]
+        else:
+            d["classical_groups_tls13"] = []
+        for g in d["classical_groups_tls13"]:
+            if g in WEAK_TLS_GROUPS:
+                res.add_weak(group_name(g), WEAK_TLS_GROUPS[g])
+        d["tls13_suites"] = [
+            s for s in TLS13_SUITES if prober.handshake("-tls1_3", "-ciphersuites", s)
+        ]
+        for s in d["tls13_suites"]:
+            w = tls13_weakness(s)
+            if w:
+                res.add_weak(s, w)
+    else:
+        d["pq_groups"], d["classical_groups_tls13"], d["tls13_suites"] = [], [], []
+
+    # TLS 1.2: list the accepted ciphers by dropping each one as it is accepted.
+    if prober.handshake("-tls1_2", "-cipher", LEGACY_CIPHERS):
+        versions.append("TLSv1.2")
+        accepted = []
+        while len(accepted) < 100:
+            cs = LEGACY_CIPHERS + "".join(f":!{c}" for c in accepted)
+            r = prober.handshake("-tls1_2", "-cipher", cs)
+            if not r or r[1] in accepted:
+                break
+            accepted.append(r[1])
+        d["tls12_ciphers"] = accepted
+        if any(c.startswith("ECDHE-") for c in accepted) and prober.handshake(
+            "-tls1_2", "-cipher", LEGACY_CIPHERS, "-groups", "x25519:secp256r1"
+        ):
+            res.add_weak("TLS 1.2 ECDHE", f"key exchange over x25519/P-256: {ECC256_WHY}")
+        for c in accepted:
+            for w in tls12_weakness(c):
+                res.add_weak(c, w)
+
+    for flag, name in (("-tls1_1", "TLSv1.1"), ("-tls1", "TLSv1.0")):
+        if prober.handshake(flag, "-cipher", LEGACY_CIPHERS):
+            versions.append(name)
+            res.add_weak(name, "deprecated protocol version (RFC 8996)")
+
+    d["versions"] = versions
+    if versions:
+        probe_certs(res, prober, local_sigalgs, tls13="TLSv1.3" in versions)
+    d["handshakes"] = prober.handshakes
+    if not versions:
+        return False
+
+    pq = d.get("pq_cert")
+    if not strict_certs and pq and not chain_fully_pq(pq):
+        res.notes.append("PQ leaf certificate, but the chain has classical keys or signatures")
+
+    why = []
+    if d["classical_groups_tls13"]:
+        why.append("classical TLS 1.3 groups accepted")
+    if versions != ["TLSv1.3"]:
+        why.append("pre-1.3 TLS accepted (always classical kex)")
+    why += cert_fallbacks(d, strict_certs)
+    if not d["pq_groups"]:
+        res.verdict = "NOT PQ-ready"
+    elif why:
+        res.verdict = "PQ-ready"
+        res.notes.append("fallbacks: " + "; ".join(why))
+    else:
+        res.verdict = "PQ-hardened"
+    return True
+
+
+# --------------------------------------------------------------------------
+# SSH probing (KEXINIT is sent in the clear)
+# --------------------------------------------------------------------------
+class _Buf:
+    def __init__(self, sock):
+        self.s, self.b = sock, b""
+
+    def _fill(self):
+        chunk = self.s.recv(65536)
+        if not chunk:
+            raise ConnectionError("connection closed")
+        self.b += chunk
+
+    def line(self, limit=8192):
+        while b"\n" not in self.b:
+            if len(self.b) > limit:
+                raise ValueError("line too long")
+            self._fill()
+        ln, self.b = self.b.split(b"\n", 1)
+        return ln.rstrip(b"\r")
+
+    def exact(self, n):
+        while len(self.b) < n:
+            self._fill()
+        out, self.b = self.b[:n], self.b[n:]
+        return out
+
+
+def ssh_kexinit(host, port, timeout):
+    with socket.create_connection((host, port), timeout=timeout) as s:
+        s.settimeout(timeout)
+        buf = _Buf(s)
+        s.sendall(b"SSH-2.0-pqc_scan_0.1\r\n")
+        for _ in range(64):
+            banner = buf.line()
+            if banner.startswith(b"SSH-"):
+                break
+        else:
+            raise ValueError("no SSH banner")
+        plen, padlen = struct.unpack(">IB", buf.exact(5))
+        if plen > 256 * 1024:
+            raise ValueError("bogus packet length")
+        body = buf.exact(plen - 1)
+        payload = body[: len(body) - padlen]
+        if payload[0] != 20:
+            raise ValueError(f"expected KEXINIT, got msg {payload[0]}")
+        off, lists = 17, []
+        for _ in range(10):
+            (ln,) = struct.unpack(">I", payload[off : off + 4])
+            off += 4
+            raw = payload[off : off + ln].decode("ascii", "replace")
+            lists.append(raw.split(",") if raw else [])
+            off += ln
+    keys = [
+        "kex",
+        "hostkey",
+        "enc_c2s",
+        "enc_s2c",
+        "mac_c2s",
+        "mac_s2c",
+        "comp_c2s",
+        "comp_s2c",
+        "lang_c2s",
+        "lang_s2c",
+    ]
+    return banner.decode("ascii", "replace"), dict(zip(keys, lists, strict=True))
+
+
+def ssh_rsa_host_key_bits(host, port, timeout):
+    """Fetch the RSA host key with ssh-keyscan and return its modulus size."""
+    try:
+        p = subprocess.run(
+            ["ssh-keyscan", "-t", "rsa", "-p", str(port), "-T", str(int(max(timeout, 1))), host],
+            capture_output=True,
+            text=True,
+            timeout=timeout * 2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "ssh-rsa":
+            try:
+                blob = base64.b64decode(parts[2])
+                off, fields = 0, []
+                for _ in range(3):  # string "ssh-rsa", mpint e, mpint n
+                    (n,) = struct.unpack(">I", blob[off : off + 4])
+                    fields.append(blob[off + 4 : off + 4 + n])
+                    off += 4 + n
+                return int.from_bytes(fields[2], "big").bit_length()
+            except (ValueError, struct.error, IndexError):
+                return None
+    return None
+
+
+def ssh_user_auth_algs(host, port, timeout):
+    """Return the server-sig-algs list (accepted user-key algorithms), or None.
+
+    The list is sent in SSH_MSG_EXT_INFO, after encryption starts, so we let
+    the local OpenSSH client do the key exchange and read its debug output.
+    The client then tries "none" auth and is refused; the server will log a
+    failed login for the probe user.
+    """
+    cmd = [
+        "ssh", "-vvv", "-p", str(port),
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "PreferredAuthentications=none",
+        "-o", f"ConnectTimeout={int(max(timeout, 1))}",
+        "-F", "/dev/null",
+        f"pqc-scan@{host}", "true",
+    ]  # fmt: skip
+    try:
+        p = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout * 2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.findall(r"server-sig-algs=<([^>]*)>", p.stderr)
+    return [a for a in m[-1].split(",") if a] if m else None
+
+
+def probe_ssh(res, host, port, timeout, auth_probe=True):
+    banner, k = ssh_kexinit(host, port, timeout)
+    d = res.details
+    d["banner"] = banner
+    kex = [a for a in k["kex"] if a not in SSH_PSEUDO_KEX]
+    d["kex"] = kex
+    d["pq_kex"] = [a for a in kex if ssh_is_pq_kex(a)]
+    d["classical_kex"] = [a for a in kex if not ssh_is_pq_kex(a)]
+    d["hostkey"] = k["hostkey"]
+    d["pq_hostkey"] = [a for a in k["hostkey"] if ssh_is_pq_hostkey(a)]
+    d["classical_hostkey"] = [a for a in k["hostkey"] if not ssh_is_pq_hostkey(a)]
+    d["user_auth_algs"] = ssh_user_auth_algs(host, port, timeout) if auth_probe else None
+    ua = d["user_auth_algs"] or []
+    d["pq_user_auth_algs"] = [x for x in ua if ssh_is_pq_hostkey(x)]
+    d["classical_user_auth_algs"] = [x for x in ua if not ssh_is_pq_hostkey(x)]
+    d["ciphers"] = list(dict.fromkeys(k["enc_c2s"] + k["enc_s2c"]))
+    d["macs"] = list(dict.fromkeys(k["mac_c2s"] + k["mac_s2c"]))
+    d["strict_kex"] = "kex-strict-s-v00@openssh.com" in k["kex"]
+
+    if banner.startswith("SSH-1."):
+        res.add_weak("SSH-1", "SSH protocol 1 offered")
+    for a in kex:
+        w = ssh_kex_weak(a)
+        if w:
+            res.add_weak(a, f"kex: {w}")
+    for a in d["hostkey"]:
+        w = ssh_sig_weak(a)
+        if w:
+            res.add_weak(a, f"host key: {w}")
+    if any(a.startswith(("rsa-sha2-", "ssh-rsa")) for a in d["hostkey"]):
+        bits = ssh_rsa_host_key_bits(host, port, timeout)
+        d["rsa_host_key_bits"] = bits
+        w = rsa_size_weakness(bits) if bits else None
+        if w:
+            res.add_weak(f"RSA-{bits} host key", w)
+    for a in d["user_auth_algs"] or []:
+        w = ssh_sig_weak(a)
+        if w:
+            res.add_weak(a, f"accepted for user keys: {w}")
+    for a in d["ciphers"]:
+        w = ssh_cipher_weak(a)
+        if w:
+            res.add_weak(a, f"cipher: {w}")
+    for a in d["macs"]:
+        w = ssh_mac_weak(a)
+        if w:
+            res.add_weak(a, f"MAC: {w}")
+    terrapin_prone = any(c == "chacha20-poly1305@openssh.com" for c in d["ciphers"]) or any(
+        "-etm@" in m for m in d["macs"]
+    )
+    if terrapin_prone and not d["strict_kex"]:
+        res.add_weak("Terrapin", "CVE-2023-48795: ChaCha20/EtM offered without strict kex")
+
+    fallbacks = []
+    if d["classical_kex"]:
+        fallbacks.append("classical kex")
+    if d["classical_hostkey"]:
+        fallbacks.append("classical host keys")
+    ua = d["user_auth_algs"]
+    if ua is None:
+        if auth_probe:
+            res.notes.append("could not read accepted user-key algorithms (server-sig-algs)")
+    elif d["classical_user_auth_algs"]:
+        fallbacks.append("classical user keys accepted")
+
+    if not d["pq_kex"]:
+        res.verdict = "NOT PQ-ready"
+    elif fallbacks:
+        res.verdict = "PQ-ready"
+        res.notes.append("fallbacks: " + "; ".join(fallbacks))
+    else:
+        res.verdict = "PQ-hardened"
+
+
+# --------------------------------------------------------------------------
+# CNSA 2.0 (NSA Commercial National Security Algorithm Suite 2.0)
+#   ML-KEM-1024, ML-DSA-87, AES-256, SHA-384/512; TLS 1.3 only. Hybrids with
+#   P-384 are accepted. A service passes only if everything it accepts is
+#   CNSA 2.0, since a client could otherwise negotiate something else.
+# --------------------------------------------------------------------------
+CNSA2_TLS_GROUPS = {"MLKEM1024", "SecP384r1MLKEM1024"}
+CNSA2_TLS_SUITES = {"TLS_AES_256_GCM_SHA384"}
+CNSA2_SSH_KEX = {"mlkem1024nistp384-sha384"}
+CNSA2_SSH_CIPHERS = {"aes256-gcm@openssh.com"}
+
+
+def cnsa2_sig_ok(name):
+    n = name.upper().replace("-", "").replace("_", "")
+    return "MLDSA87" in n and "25519" not in n
+
+
+def _extra(label, accepted, allowed):
+    bad = [a for a in accepted if a not in allowed]
+    return [f"{label}: {', '.join(bad)}"] if bad else []
+
+
+def cnsa2_tls_gaps(d):
+    gaps = []
+    if d.get("versions") != ["TLSv1.3"]:
+        gaps.append(f"TLS 1.3 only (accepts {', '.join(d.get('versions', []))})")
+    groups = d.get("pq_groups", []) + d.get("classical_groups_tls13", [])
+    if not set(groups) & CNSA2_TLS_GROUPS:
+        gaps.append("no ML-KEM-1024 key exchange")
+    gaps += _extra("non-CNSA groups accepted", groups, CNSA2_TLS_GROUPS)
+    gaps += _extra("non-CNSA suites accepted", d.get("tls13_suites", []), CNSA2_TLS_SUITES)
+    if d.get("tls12_ciphers"):
+        gaps.append("TLS 1.2 ciphers accepted")
+    pq, classical = d.get("pq_cert"), d.get("classical_cert")
+    if classical:
+        gaps.append(f"classical certificate offered ({classical[0]['key']})")
+    if not pq:
+        gaps.append("no ML-DSA-87 certificate")
+    else:
+        bad = [
+            f"{cn(c['subject'])}: {c['key']}/{c['sigalg']}"
+            for c in pq
+            if not cnsa2_sig_ok(c["key"])
+            or (c["subject"] != c["issuer"] and not cnsa2_sig_ok(c["sigalg"]))
+        ]
+        if bad:
+            gaps.append("certificate chain not all ML-DSA-87 (" + "; ".join(bad) + ")")
+    return gaps
+
+
+def cnsa2_ssh_gaps(d):
+    gaps = []
+    if not set(d.get("kex", [])) & CNSA2_SSH_KEX:
+        gaps.append("no mlkem1024nistp384-sha384 kex")
+    gaps += _extra("non-CNSA kex offered", d.get("kex", []), CNSA2_SSH_KEX)
+    gaps += _extra("non-CNSA ciphers offered", d.get("ciphers", []), CNSA2_SSH_CIPHERS)
+    if not any(cnsa2_sig_ok(a) for a in d.get("hostkey", [])):
+        gaps.append("no ML-DSA-87 host key")
+    gaps += _extra(
+        "non-CNSA host keys",
+        [a for a in d.get("hostkey", []) if not cnsa2_sig_ok(a)],
+        set(),
+    )
+    ua = d.get("user_auth_algs")
+    if ua is None:
+        gaps.append("could not verify accepted user-key algorithms")
+    else:
+        gaps += _extra("non-CNSA user keys accepted", [a for a in ua if not cnsa2_sig_ok(a)], set())
+    return gaps
+
+
+def check_cnsa2(res):
+    if res.verdict in ("NO CRYPTO", "NO TLS", "ERROR", "UNKNOWN"):
+        return
+    gaps = cnsa2_ssh_gaps(res.details) if res.protocol == "ssh" else cnsa2_tls_gaps(res.details)
+    res.cnsa2 = {"compliant": not gaps, "gaps": gaps}
+
+
+# --------------------------------------------------------------------------
+# Discovery
+# --------------------------------------------------------------------------
+PLAINTEXT_PORTS = {p for p, v in SERVICES.items() if v[1] == "plaintext"}
+
+
+def port_open(host, port, timeout):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def sniff(host, port, timeout):
+    """Return the first bytes the server sends unprompted (b"" if none)."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            s.settimeout(min(timeout, 3))
+            try:
+                return s.recv(1024)
+            except TimeoutError:
+                return b""
+    except OSError:
+        return b""
+
+
+def looks_like_http(host, port, timeout):
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(b"HEAD / HTTP/1.0\r\n\r\n")
+            return s.recv(16).startswith(b"HTTP/")
+    except OSError:
+        return False
+
+
+def classify(host, port, timeout):
+    """Return (label, kind, starttls) for an open port."""
+    if port in SERVICES and SERVICES[port][1] not in ("sniff", "plaintext"):
+        return SERVICES[port]
+    label = SERVICES.get(port, ("?",))[0]
+    b = sniff(host, port, timeout)
+    if b.startswith(b"SSH-"):
+        return ("ssh", "ssh", None)
+    if b.startswith(b"220"):
+        if b"FTP" in b.upper():
+            return ("ftp", "starttls", "ftp")
+        return ("smtp", "starttls", "smtp")
+    if b.startswith(b"* OK"):
+        return ("imap", "starttls", "imap")
+    if b.startswith(b"+OK"):
+        return ("pop3", "starttls", "pop3")
+    if len(b) > 4 and b[4] == 0x0A:  # MySQL handshake v10
+        return ("mysql", "starttls", "mysql")
+    if b:
+        return (label if label != "?" else "unknown", "plaintext", None)
+    return (label, "tls-or-plain", None)
+
+
+def scan_service(host, port, args, local_groups, local_sigalgs=None):
+    res = _scan_service(host, port, args, local_groups, local_sigalgs)
+    if args.cnsa2:
+        check_cnsa2(res)
+    return res
+
+
+def _scan_service(host, port, args, local_groups, local_sigalgs=None):
+    label, kind, starttls = classify(host, port, args.timeout)
+    res = Result(port=port, service=label)
+    xmpphost = args.sni or host
+    try:
+        if kind == "ssh":
+            res.protocol = "ssh"
+            probe_ssh(res, host, port, args.timeout, args.ssh_auth_probe)
+            return res
+        if kind == "plaintext":
+            res.protocol, res.verdict = "plaintext", "NO CRYPTO"
+            res.notes.append("server speaks an unrecognized cleartext protocol")
+            return res
+        if kind in ("tls", "tls-or-plain"):
+            res.protocol = "tls"
+            p = TLSProber(host, port, None, args.sni, args.timeout, xmpphost)
+            if probe_tls(res, p, local_groups, local_sigalgs, args.strict_tls_certs):
+                return res
+            if kind == "tls":
+                res.verdict, res.error = "NO TLS", "TLS handshake failed for every version"
+                return res
+            if looks_like_http(host, port, args.timeout):
+                res.service, res.protocol = "http", "plaintext"
+                res.verdict = "NO CRYPTO"
+                res.notes.append("plaintext HTTP")
+            else:
+                res.protocol, res.verdict = "unknown", "NO CRYPTO"
+                res.notes.append("no TLS or SSH detected")
+            return res
+        # starttls
+        res.protocol = f"starttls/{starttls}"
+        p = TLSProber(host, port, starttls, args.sni, args.timeout, xmpphost)
+        if not probe_tls(res, p, local_groups, local_sigalgs, args.strict_tls_certs):
+            res.verdict = "NO TLS"
+            res.error = "STARTTLS not offered or handshake failed"
+        return res
+    except Exception as e:  # noqa: BLE001 - one service must not kill the scan
+        res.verdict, res.error = "ERROR", f"{type(e).__name__}: {e}"
+        return res
+
+
+# --------------------------------------------------------------------------
+# Environment checks / CLI
+# --------------------------------------------------------------------------
+def local_tls_groups():
+    try:
+        out = subprocess.run(
+            [OPENSSL, "list", "-tls-groups"], capture_output=True, text=True, check=True
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return set()
+    return set(out.strip().replace("\n", ":").split(":"))
+
+
+def local_tls_sigalgs():
+    try:
+        out = subprocess.run(
+            [OPENSSL, "list", "-tls-signature-algorithms"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return set(out.strip().replace("\n", ":").split(":"))
+
+
+def local_missing_legacy():
+    try:
+        out = subprocess.run(
+            [OPENSSL, "ciphers", LEGACY_CIPHERS], capture_output=True, text=True
+        ).stdout
+    except OSError:
+        return []
+    have = out.strip().split(":")
+    checks = {"RC4": "RC4", "3DES": "DES-CBC3", "NULL": "NULL", "EXPORT": "EXP"}
+    return [k for k, v in checks.items() if not any(v in c for c in have)]
+
+
+def parse_ports(spec):
+    ports = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            ports.update(range(int(a), int(b) + 1))
+        else:
+            ports.add(int(part))
+    return sorted(p for p in ports if 0 < p < 65536)
+
+
+COLORS = {
+    "PQ-hardened": "32",
+    "PQ-ready": "33",
+    "NOT PQ-ready": "31",
+    "NO CRYPTO": "31",
+    "NO TLS": "31",
+    "ERROR": "35",
+}
+
+
+GROUP_ALIASES = {"secp256r1": "P-256", "secp384r1": "P-384", "secp521r1": "P-521"}
+
+
+def group_name(g):
+    return f"{g} ({GROUP_ALIASES[g]})" if g in GROUP_ALIASES else g
+
+
+def fmt_chain(chain):
+    if not chain:
+        return "(none)"
+    return "\n".join(
+        f"{'' if i == 0 else '<- '}{cn(c['subject'])}: {c['key']}, "
+        f"signed {c['sigalg']}, expires {c['not_after']}"
+        for i, c in enumerate(chain)
+    )
+
+
+DETAIL_HOOKS = {}  # protocol -> fn(result) -> rows, for other modes
+
+
+def detail_rows(r):
+    d = r.details
+    if r.protocol in DETAIL_HOOKS:
+        rows = DETAIL_HOOKS[r.protocol](r)
+    elif r.protocol == "ssh":
+        ua_known = d.get("user_auth_algs") is not None
+        rows = [
+            ("banner", d.get("banner")),
+            ("PQ kex", d.get("pq_kex")),
+            ("classical kex", d.get("classical_kex")),
+            ("PQ host keys", d.get("pq_hostkey")),
+            ("classical host keys", d.get("classical_hostkey")),
+            ("RSA host key size", d.get("rsa_host_key_bits")),
+            ("PQ user keys", d.get("pq_user_auth_algs") if ua_known else "(unknown)"),
+            (
+                "classical user keys",
+                d.get("classical_user_auth_algs") if ua_known else "(unknown)",
+            ),
+            ("ciphers", d.get("ciphers")),
+            ("MACs", d.get("macs")),
+            ("strict kex", d.get("strict_kex")),
+        ]
+    elif d.get("versions"):
+        rows = [
+            ("versions", d.get("versions")),
+            ("PQ groups", d.get("pq_groups")),
+            ("classical 1.3 groups", [group_name(g) for g in d.get("classical_groups_tls13", [])]),
+            ("TLS 1.3 suites", d.get("tls13_suites")),
+            ("TLS 1.2 ciphers", d.get("tls12_ciphers")),
+            ("PQ cert", fmt_chain(d.get("pq_cert"))),
+            ("classical cert", fmt_chain(d.get("classical_cert"))),
+            ("handshakes", d.get("handshakes")),
+        ]
+    else:
+        rows = []
+    out = []
+    for k, v in rows:
+        if v is None:
+            continue
+        if isinstance(v, list):
+            v = ", ".join(v) if v else "(none)"
+        out.append((k, str(v)))
+    return out
+
+
+@dataclass
+class View:
+    """How a mode labels its results: identifying columns and a panel label."""
+
+    columns: list  # (header, fn(result), style, justify)
+    label: Callable
+
+
+HOST_VIEW = View(
+    columns=[
+        ("Port", lambda r: f"{r.port}/tcp", "cyan", "right"),
+        ("Service", lambda r: r.service, None, "left"),
+        ("Transport", lambda r: r.protocol, "dim", "left"),
+    ],
+    label=lambda r: f"{r.port}/tcp {r.service} ({r.protocol})",
+)
+
+
+def render_plain(results, verbose, color, view=HOST_VIEW):
+    def c(code, s):
+        return f"\033[{code}m{s}\033[0m" if color else s
+
+    for r in results:
+        head = c(COLORS.get(r.verdict, "0"), r.verdict)
+        if r.weak:
+            head += ", " + c("1;31", "weak crypto allowed!")
+        if r.cnsa2 is not None:
+            ok = r.cnsa2["compliant"]
+            head += "; CNSA 2.0 " + c("32" if ok else "31", "compliant" if ok else "not compliant")
+        print(f"  {view.label(r):<40} {head}")
+        if not verbose:
+            continue
+        if r.error:
+            print(f"      error: {r.error}")
+        for k, v in detail_rows(r):
+            v = v.replace("\n", "\n" + " " * 29)
+            print(f"      {k + ':':<22} {v}")
+        for n in r.notes:
+            print(f"      note: {n}")
+        if r.weak_reasons:
+            print("      weak:")
+            for w in r.weak_reasons:
+                print(f"        - {w['item']}: {w['why']}")
+        if r.cnsa2 and r.cnsa2["gaps"]:
+            print("      CNSA 2.0 gaps:")
+            for g in r.cnsa2["gaps"]:
+                print(f"        - {g}")
+        print()
+
+
+RICH_STYLES = {
+    "PQ-hardened": "bold green",
+    "PQ-ready": "bold yellow",
+    "NOT PQ-ready": "bold red",
+    "NO CRYPTO": "red",
+    "NO TLS": "red",
+    "ERROR": "magenta",
+}
+
+
+def verdict_text(r):
+    t = Text(r.verdict, style=RICH_STYLES.get(r.verdict, ""))
+    if r.weak:
+        t.append(", weak crypto allowed!", style="bold red")
+    return t
+
+
+def render_rich(console, title, results, verbose, view=HOST_VIEW):
+    t = Table(title=title, box=box.ROUNDED, header_style="bold", title_justify="left")
+    for header, _, style, justify in view.columns:
+        t.add_column(header, justify=justify, style=style, no_wrap=True)
+    t.add_column("Verdict", no_wrap=True)
+    cnsa = any(r.cnsa2 is not None for r in results)
+    if cnsa:
+        t.add_column("CNSA 2.0", no_wrap=True)
+    if verbose:
+        t.add_column("Weak crypto", style="red", overflow="fold")
+        t.add_column("Notes", style="dim", overflow="fold")
+    for r in results:
+        cells = [fn(r) for _, fn, _, _ in view.columns] + [verdict_text(r)]
+        if cnsa:
+            if r.cnsa2 is None:
+                cells.append(Text("-", style="dim"))
+            elif r.cnsa2["compliant"]:
+                cells.append(Text("compliant", style="bold green"))
+            else:
+                cells.append(Text("not compliant", style="red"))
+        if verbose:
+            notes = ([f"error: {r.error}"] if r.error else []) + r.notes
+            cells += [", ".join(r.weak_items()), "; ".join(notes)]
+        t.add_row(*cells)
+    console.print(t)
+    if not verbose:
+        return
+
+    for r in results:
+        rows = detail_rows(r)
+        gaps = (r.cnsa2 or {}).get("gaps", [])
+        if not (rows or r.weak_reasons or gaps):
+            continue
+        g = Table.grid(padding=(0, 2))
+        g.add_column(style="bold", no_wrap=True)
+        g.add_column(overflow="fold")
+        for k, v in rows:
+            g.add_row(k, v)
+        parts = [g]
+        if r.weak_reasons:
+            w = Table(box=box.SIMPLE_HEAD, header_style="bold red", expand=True)
+            w.add_column("Weak item", style="red", no_wrap=True)
+            w.add_column("Why", overflow="fold")
+            for reason in r.weak_reasons:
+                w.add_row(reason["item"], reason["why"])
+            parts.append(w)
+        if gaps:
+            c = Table(box=box.SIMPLE_HEAD, header_style="bold red", expand=True)
+            c.add_column("CNSA 2.0 gaps", overflow="fold")
+            for gap in gaps:
+                c.add_row(gap)
+            parts.append(c)
+        head = Text.assemble((f"{view.label(r)} ", "bold"), verdict_text(r))
+        console.print(
+            Panel(
+                Group(*parts),
+                title=head,
+                title_align="left",
+                border_style=RICH_STYLES.get(r.verdict, "").replace("bold ", "") or "white",
+            )
+        )
+
+
+class Output:
+    """Progress messages on stderr, and the results as a table or JSON."""
+
+    def __init__(self, args):
+        self.args = args
+        self.rich = HAVE_RICH and not args.json
+        if self.rich:
+            self.out = Console(no_color=not args.color, highlight=False)
+            self.err = Console(stderr=True, no_color=not args.color, highlight=False)
+
+    def status(self, msg):
+        if self.rich:
+            return self.err.status(msg)
+        if not self.args.json:
+            print(msg, file=sys.stderr)
+        return nullcontext()
+
+    def note(self, msg):
+        if self.args.json:
+            return
+        if self.rich:
+            self.err.print(Text(msg, style="dim"))
+        else:
+            print(msg, file=sys.stderr)
+
+    def footnote(self, msg):
+        if self.rich:
+            self.out.print(Text(msg, style="dim"))
+        else:
+            print(msg)
+
+    def emit(self, title, results, meta, view=HOST_VIEW):
+        if self.args.json:
+            print(json.dumps({**meta, "results": [asdict(r) for r in results]}, indent=2))
+            return False
+        if not results:
+            return False
+        if self.rich:
+            render_rich(self.out, title, results, self.args.verbose, view)
+        else:
+            render_plain(results, self.args.verbose, sys.stdout.isatty() and self.args.color, view)
+        return True
+
+
+# --------------------------------------------------------------------------
+# Config file
+# --------------------------------------------------------------------------
+CONFIG_SECTION = "pqc-scan"
+CONFIG_KEYS = {
+    "ports": str,
+    "cnsa2": bool,
+    "strict_tls_certs": bool,
+    "timeout": (int, float),
+    "jobs": int,
+    "ssh_auth_probe": bool,
+    "color": bool,
+    "openssl": str,
+    "include_plaintext_ports": bool,
+    "user_config": bool,
+    "clients": str,
+}
+
+
+def config_paths():
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return ["/etc/pqc-utils/config.toml", os.path.join(xdg, "pqc-utils", "config.toml")]
+
+
+def load_config(explicit=None):
+    """Merge the [pqc-scan] sections of the config files; later files win."""
+    paths = [explicit] if explicit else [p for p in config_paths() if os.path.exists(p)]
+    merged = {}
+    for path in paths:
+        try:
+            with open(path, "rb") as f:
+                data = tomllib.load(f)
+        except OSError as e:
+            sys.exit(f"error: cannot read config {path}: {e.strerror}")
+        except tomllib.TOMLDecodeError as e:
+            sys.exit(f"error: {path}: {e}")
+        section = data.get(CONFIG_SECTION, {})
+        if not isinstance(section, dict):
+            sys.exit(f"error: {path}: [{CONFIG_SECTION}] must be a table")
+        for key, val in section.items():
+            want = CONFIG_KEYS.get(key)
+            if want is None:
+                sys.exit(
+                    f"error: {path}: unknown key {key!r} in [{CONFIG_SECTION}] "
+                    f"(valid: {', '.join(CONFIG_KEYS)})"
+                )
+            if not isinstance(val, want) or (want is not bool and isinstance(val, bool)):
+                sys.exit(f"error: {path}: {key} has the wrong type ({type(val).__name__})")
+            merged[key] = val
+    return merged
+
+
+MODES_EPILOG = """modes:
+  host           scan the TCP services on one host (pqc-scan host --help)
+  local-clients  check this machine's TLS and SSH clients (pqc-scan local-clients --help)
+"""
+
+
+def build_parser(config=None):
+    """Build the CLI parser. `config` (from load_config) supplies defaults."""
+    common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    common.add_argument(
+        "--config",
+        help="config file (default: /etc/pqc-utils/config.toml, then "
+        "~/.config/pqc-utils/config.toml; settings go in a [pqc-scan] section)",
+    )
+    common.add_argument("-v", "--verbose", action="store_true")
+    common.add_argument("--json", action="store_true", help="JSON output")
+    common.add_argument("--color", action=argparse.BooleanOptionalAction, default=True)
+    common.add_argument("--openssl", default="openssl", help="path to openssl binary")
+
+    ap = argparse.ArgumentParser(
+        prog="pqc-scan",
+        description=__doc__,
+        epilog=MODES_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    sub = ap.add_subparsers(dest="mode", metavar="MODE", required=True)
+
+    h = sub.add_parser(
+        "host",
+        parents=[common],
+        help="scan the TCP services on one host",
+        description="Scan the TCP services on one host and report PQ readiness.",
+        allow_abbrev=False,
+    )
+    h.add_argument("target", help="hostname or IP address")
+    h.add_argument(
+        "-p",
+        "--port",
+        "--ports",
+        dest="ports",
+        help="port(s) to scan, e.g. 443 or 22,443,8000-8100 "
+        "(default: well-known TLS/SSH/mail/db ports)",
+    )
+    h.add_argument("--all-ports", action="store_true", help="scan 1-65535")
+    h.add_argument(
+        "--include-plaintext-ports",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="also probe ports expected to be plaintext (e.g. 80) and report "
+        "services found to have no crypto",
+    )
+    h.add_argument("--sni", help="SNI / hostname to send (default: target if it is a name)")
+    h.add_argument(
+        "--cnsa2",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="also check each service against NSA's CNSA 2.0 suite",
+    )
+    h.add_argument(
+        "--strict-tls-certs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="TLS is only PQ-hardened with a PQ certificate chain all the way up and "
+        "no classical certificate offered (default: strong classical chains are fine)",
+    )
+    h.add_argument("-t", "--timeout", type=float, default=8.0, help="per-connection timeout")
+    h.add_argument("-j", "--jobs", type=int, default=8, help="services probed in parallel")
+    h.add_argument(
+        "--ssh-auth-probe",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="run the local ssh client to read the user-key algorithms sshd accepts "
+        "(it shows up as a failed login in the server's logs)",
+    )
+    lc = sub.add_parser(
+        "local-clients",
+        parents=[common],
+        help="check this machine's TLS and SSH clients",
+        description="Check how PQ-ready this machine's TLS and SSH clients are: what "
+        "openssl, curl, wget, gnutls-cli and Python actually offer, and the OpenSSH "
+        "client's algorithm settings.",
+        allow_abbrev=False,
+    )
+    lc.add_argument(
+        "--clients",
+        help="comma-separated clients to check (default: all of ssh, openssl, curl, "
+        "wget, gnutls-cli, python)",
+    )
+    lc.add_argument(
+        "--user-config",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="check your own setup (~/.ssh/config, ~/.curlrc, $OPENSSL_CONF, ...) "
+        "instead of only the system-wide config",
+    )
+    lc.add_argument(
+        "--cnsa2",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="also check each client against NSA's CNSA 2.0 suite",
+    )
+    lc.add_argument(
+        "--strict-tls-certs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="a TLS client is only PQ-hardened if it accepts PQ server signatures only",
+    )
+    lc.add_argument("-t", "--timeout", type=float, default=10.0, help="per-client timeout")
+
+    # Defaults on the top-level parser don't reach subcommand options.
+    if config:
+        h.set_defaults(**config)
+        lc.set_defaults(**config)
+    return ap
+
+
+def main(argv=None):
+    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    pre.add_argument("--config")
+    known, _ = pre.parse_known_args(argv)
+    args = build_parser(load_config(known.config)).parse_args(argv)
+    if args.mode == "host":
+        cmd_host(args)
+    elif args.mode == "local-clients":
+        from pqc_utils.clients import cmd_local_clients
+
+        cmd_local_clients(args)
+
+
+def cmd_host(args):
+    global OPENSSL
+    OPENSSL = args.openssl
+
+    groups = local_tls_groups()
+    sigalgs = local_tls_sigalgs()
+    if "X25519MLKEM768" not in groups:
+        sys.exit(f"error: '{OPENSSL}' does not support X25519MLKEM768; need OpenSSL >= 3.5")
+
+    try:
+        info = socket.getaddrinfo(args.target, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as e:
+        sys.exit(f"error: cannot resolve {args.target}: {e}")
+    host = info[0][4][0]
+    if args.sni is None and host != args.target:
+        args.sni = args.target
+
+    if args.ports is not None:
+        args.ports = str(args.ports)
+    if args.all_ports:
+        ports = list(range(1, 65536))
+    elif args.ports:
+        ports = parse_ports(args.ports)
+    else:
+        ports = sorted(SERVICES)
+
+    o = Output(args)
+    title = (f"{args.target} ({host})" if host != args.target else host) + (
+        f", SNI={args.sni}" if args.sni else ", no SNI"
+    )
+    status, note = o.status, o.note
+
+    if not args.include_plaintext_ports:
+        skipped = [p for p in ports if p in PLAINTEXT_PORTS]
+        ports = [p for p in ports if p not in PLAINTEXT_PORTS]
+        if skipped and (args.ports or args.all_ports):
+            note(
+                f"skipping plaintext port(s) {', '.join(map(str, skipped))} "
+                "(use --include-plaintext-ports)"
+            )
+
+    with status(f"Port-scanning {title}: {len(ports)} port(s)..."):
+        with cf.ThreadPoolExecutor(max_workers=256) as ex:
+            open_ports = [
+                p
+                for p, ok in zip(
+                    ports,
+                    ex.map(lambda p: port_open(host, p, min(args.timeout, 2)), ports),
+                    strict=True,
+                )
+                if ok
+            ]
+    if not open_ports:
+        note("No open ports found.")
+    with status(f"Probing {len(open_ports)} open port(s): {', '.join(map(str, open_ports))}..."):
+        with cf.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+            results = list(
+                ex.map(lambda p: scan_service(host, p, args, groups, sigalgs), open_ports)
+            )
+    if not args.include_plaintext_ports:
+        hidden = [r.port for r in results if r.verdict == "NO CRYPTO"]
+        results = [r for r in results if r.verdict != "NO CRYPTO"]
+        if hidden:
+            note(
+                f"hiding plaintext service(s) on {', '.join(map(str, hidden))} "
+                "(use --include-plaintext-ports)"
+            )
+
+    meta = {"mode": "host", "target": args.target, "address": host, "sni": args.sni}
+    if o.emit(title, results, meta) and args.verbose:
+        missing = local_missing_legacy()
+        if missing:
+            o.footnote(
+                f"(local OpenSSL cannot offer {', '.join(missing)}, so servers "
+                "accepting those can't be detected)"
+            )
+
+
+if __name__ == "__main__":
+    main()

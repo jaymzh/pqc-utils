@@ -1,0 +1,28 @@
+# pqc-utils configuration.
+#
+# pqc-scan reads /etc/pqc-utils/config.toml, then ~/.config/pqc-utils/config.toml
+# (or $XDG_CONFIG_HOME/pqc-utils/config.toml); later files win, and command-line
+# flags win over both. Use --config PATH to read a single specific file instead.
+
+[pqc-scan]
+# TLS is PQ-hardened only with a PQ certificate chain all the way up, and no
+# classical certificate offered alongside it. When false, a strong classical
+# chain doesn't stop a service from being PQ-hardened.
+# strict_tls_certs = false
+
+# Also check each service against NSA's CNSA 2.0 suite.
+# cnsa2 = false
+
+# Probe ports expected to be plaintext (e.g. 80) and show services found to
+# have no crypto.
+# include_plaintext_ports = false
+
+# Run the local ssh client to read the user-key algorithms sshd accepts. Shows
+# up as a failed login in the server's logs.
+# ssh_auth_probe = true
+
+# ports = "22,443,993"
+# timeout = 8.0
+# jobs = 8
+# color = true
+# openssl = "/usr/bin/openssl"
