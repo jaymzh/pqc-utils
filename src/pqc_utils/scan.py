@@ -1315,7 +1315,9 @@ def detail_rows(r):
 class View:
     """How a mode labels its results: identifying columns and a panel label."""
 
-    columns: list  # (header, fn(result), style, justify)
+    # (header, fn(result), style, justify[, trim]). When the table is too wide,
+    # trim columns are cut short (with an ellipsis) before any other column.
+    columns: list
     label: Callable
 
 
@@ -1413,8 +1415,10 @@ def verdict_text(r):
 
 def render_rich(console, title, results, verbose, view=HOST_VIEW):
     t = Table(title=title, box=box.ROUNDED, header_style="bold", title_justify="left")
-    for header, _, style, justify in view.columns:
-        t.add_column(header, justify=justify, style=style, no_wrap=True)
+    for header, _, style, justify, *trim in view.columns:
+        # Rich shrinks only wrappable columns until the table fits; the cells
+        # themselves are no_wrap Text, so they are cut rather than wrapped.
+        t.add_column(header, justify=justify, style=style, no_wrap=not any(trim))
     t.add_column("Verdict", no_wrap=True)
     cnsa = any(r.cnsa2 is not None for r in results)
     if cnsa:
@@ -1425,7 +1429,10 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
     if notes_col:
         t.add_column("Notes", style="dim", overflow="fold")
     for r in results:
-        cells = [fn(r) for _, fn, _, _ in view.columns] + [verdict_text(r)]
+        cells = [
+            Text(fn(r), no_wrap=True, overflow="ellipsis") if any(trim) else fn(r)
+            for _, fn, _, _, *trim in view.columns
+        ] + [verdict_text(r)]
         if cnsa:
             if r.cnsa2 is None:
                 cells.append(Text("-", style="dim"))
