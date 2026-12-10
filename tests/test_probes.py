@@ -176,7 +176,7 @@ def test_ssh_hardened(ssh_server):
 def test_ssh_ready_weak_terrapin(ssh_server):
     host, port = ssh_server(
         kex=["sntrup761x25519-sha512@openssh.com", "curve25519-sha256"],
-        hostkey=["ssh-rsa", "ssh-ed25519"],
+        hostkey=["ssh-rsa", "ssh-ed25519", "ssh-mldsa44-ed25519"],
         ciphers=["chacha20-poly1305@openssh.com", "aes128-cbc"],
         macs=["hmac-sha2-256"],
     )
@@ -354,3 +354,34 @@ def test_unreachable_result():
     assert r.verdict == "CLOSED" and r.notes == ["connection refused"]
     scan.check_cnsa2(r)
     assert r.cnsa2 is None
+
+
+def test_ssh_pq_kex_without_pq_host_key_not_ready(ssh_server):
+    host, port = _pq_server(ssh_server, ["ssh-ed25519"])
+    res = scan.Result(port=port, service="ssh")
+    scan.probe_ssh(res, host, port, 5)
+    assert res.verdict == "NOT PQ-ready"
+    assert any("no PQ host keys" in n for n in res.notes)
+
+
+def test_ssh_pq_kex_without_pq_user_keys_not_ready(ssh_server, user_auth):
+    user_auth["algs"] = ["rsa-sha2-512"]
+    host, port = _pq_server(ssh_server, ["ssh-mldsa44-ed25519"])
+    res = scan.Result(port=port, service="ssh")
+    scan.probe_ssh(res, host, port, 5)
+    assert res.verdict == "NOT PQ-ready"
+    assert any("no PQ user keys" in n for n in res.notes)
+
+
+@pytest.mark.parametrize("alg", ["ssh-mldsa44-ed25519", "ssh-mldsa87-p384"])
+def test_ssh_pq_hostkey_names(alg):
+    assert scan.ssh_is_pq_hostkey(alg)
+    assert scan.ssh_sig_weak(alg) is None
+
+
+def test_ssh_mldsa87_p384_hardened(ssh_server, user_auth):
+    user_auth["algs"] = ["ssh-mldsa87-p384"]
+    host, port = _pq_server(ssh_server, ["ssh-mldsa87-p384"])
+    res = scan.Result(port=port, service="ssh")
+    scan.probe_ssh(res, host, port, 5)
+    assert res.verdict == "PQ-hardened" and not res.weak

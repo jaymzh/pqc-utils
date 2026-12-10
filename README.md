@@ -33,7 +33,8 @@ why each weak item was flagged. `--json` gives machine-readable output.
 
 * **PQ-hardened:** PQ only, no classical fallbacks. For TLS: TLS 1.3 with PQ
   key exchange only. For SSH: PQ key exchange, host keys and user keys only.
-* **PQ-ready:** PQ supported, but classical fallbacks are accepted.
+* **PQ-ready:** PQ supported, but classical fallbacks are accepted. For SSH,
+  PQ key exchange, a PQ host key and PQ user keys must all be supported.
 * **NOT PQ-ready:** no PQ, or none that would be used in practice.
 
 Any verdict can carry **weak crypto allowed!** when something weak (see below)

@@ -857,8 +857,17 @@ def probe_ssh(res, host, port, timeout, auth_probe=True):
     elif d["classical_user_auth_algs"]:
         fallbacks.append("classical user keys accepted")
 
+    missing = []
     if not d["pq_kex"]:
+        missing.append("no PQ kex")
+    if not d["pq_hostkey"]:
+        missing.append("no PQ host keys")
+    if ua is not None and not d["pq_user_auth_algs"]:
+        missing.append("no PQ user keys accepted")
+    if missing:
         res.verdict = "NOT PQ-ready"
+        if d["pq_kex"] or d["pq_hostkey"] or d["pq_user_auth_algs"]:
+            res.notes.append("missing: " + "; ".join(missing))
     elif fallbacks:
         res.verdict = "PQ-ready"
         res.notes.append("fallbacks: " + "; ".join(fallbacks))
