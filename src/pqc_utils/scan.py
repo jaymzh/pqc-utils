@@ -25,6 +25,7 @@ import argparse
 import base64
 import concurrent.futures as cf
 import datetime
+import fnmatch
 import json
 import os
 import re
@@ -162,9 +163,10 @@ RULES = {
     "static-rsa-kex": "static RSA key exchange (no forward secrecy)",
     "anon-kex": "anonymous (unauthenticated) key exchange",
     "broken-cipher": "RC4, DES, 3DES, export-grade, NULL, Blowfish, CAST, and no cipher/MAC",
-    "uncommon-cipher": "Camellia, ARIA, SEED and IDEA (little scrutiny)",
+    "uncommon-cipher": "Camellia, ARIA, SEED, IDEA, GOST and SM2/SM3 (little scrutiny)",
     "short-tag": "authentication tags of 64 bits or less (CCM_8, umac-64, -96 MACs)",
-    "sha1-signatures": "SHA-1 signatures (certificates, TLS sigalgs, ssh-rsa)",
+    "sha1-signatures": "SHA-1 signatures (certificates, TLS sigalgs, ssh-rsa, DNSSEC 5/7)",
+    "sha1-ds": "SHA-1 DNSSEC DS digests",
     "sha1-kex": "SHA-1 based SSH key exchange",
     "hmac-sha1": "HMAC-SHA1 MACs in SSH",
     "md5": "MD5 (HMAC-MD5, MD5 signatures)",
@@ -177,25 +179,32 @@ TLS_VERSION_ORDER = ["SSLv3", "TLSv1.0", "TLSv1.1", "TLSv1.2", "TLSv1.3"]
 TLS_MIN_VERSIONS = {"1.0": "TLSv1.0", "1.1": "TLSv1.1", "1.2": "TLSv1.2", "1.3": "TLSv1.3"}
 THRESHOLDS = {
     "tls_min_version": ("1.2", "lowest TLS version not flagged (1.0, 1.1, 1.2 or 1.3)"),
-    "rsa_min_bits": (3072, "smallest RSA key not flagged (certificates, SSH host keys)"),
+    "rsa_min_bits": (3072, "smallest RSA key not flagged (certificates, SSH, DNSSEC)"),
     "dh_min_bits": (3072, "smallest finite-field DH group not flagged (ffdhe*, SSH DH groups)"),
 }
 
 
 @dataclass
 class WeakPolicy:
-    allow_rules: frozenset = frozenset()
-    allow_algorithms: frozenset = frozenset()
+    # name -> reason (or None); a set or list of names is accepted too
+    allow_rules: dict = field(default_factory=dict)
+    allow_algorithms: dict = field(default_factory=dict)
     tls_min_version: str = THRESHOLDS["tls_min_version"][0]
     rsa_min_bits: int = THRESHOLDS["rsa_min_bits"][0]
     dh_min_bits: int = THRESHOLDS["dh_min_bits"][0]
 
+    def __post_init__(self):
+        for name in ("allow_rules", "allow_algorithms"):
+            v = getattr(self, name)
+            if not isinstance(v, dict):
+                setattr(self, name, dict.fromkeys(v))
+
     def allowed_by(self, rule, alg):
-        """Why a weak item is allowed by config, or None if it isn't."""
+        """(what allowed a weak item, the reason given or None), or None."""
         if rule and rule in self.allow_rules:
-            return f"rule {rule}"
+            return f"rule {rule}", self.allow_rules[rule]
         if alg and alg in self.allow_algorithms:
-            return f"algorithm {alg}"
+            return f"algorithm {alg}", self.allow_algorithms[alg]
         return None
 
 
@@ -453,6 +462,11 @@ class Result:
     weak: bool = False
     weak_reasons: list = field(default_factory=list)
     opportunistic: bool = False  # weak crypto/fallbacks expected (e.g. MX SMTP)
+    pq_exempt: bool = False  # NOT PQ-ready is accepted by config
+    pq_exempt_match: str = ""  # the pq_exempt_services entry that matched
+    pq_exempt_reason: str = ""
+    opportunistic_match: str = ""
+    opportunistic_reason: str = ""
     details: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
     error: str = ""
@@ -460,8 +474,10 @@ class Result:
 
     def add_weak(self, item, why, rule=None, alg=None):
         """Record a weak item. Returns True if it counts (isn't allowed by config)."""
-        allowed = POLICY.allowed_by(rule, alg or item)
-        self.weak_reasons.append({"item": item, "why": why, "rule": rule, "allowed": allowed})
+        allowed, reason = POLICY.allowed_by(rule, alg or item) or (None, None)
+        self.weak_reasons.append(
+            {"item": item, "why": why, "rule": rule, "allowed": allowed, "allowed_reason": reason}
+        )
         if not allowed:
             self.weak = True
         return not allowed
@@ -954,29 +970,105 @@ def port_state(host, port, timeout):
 
 # Services where weak crypto and fallbacks are the right call: refusing them
 # means falling back to plaintext (RFC 7435). Port 25 is MX-to-MX SMTP.
-DEFAULT_OPPORTUNISTIC_SERVICES = [25]
+DEFAULT_OPPORTUNISTIC_SERVICES = {25: "MX-to-MX SMTP: the alternative is often plaintext"}
+# No PQ DNSSEC algorithm is standardized yet, so no signed zone can be PQ-ready:
+# don't flag what operators can't fix. Drop this once one is.
+DEFAULT_PQ_EXEMPT = {"domain": {"*": "no PQ DNSSEC algorithm is standardized yet"}}
+
+
+def _service_entry(item):
+    item = str(item).strip()
+    return int(item) if item.isdigit() else item.lower().rstrip(".")
 
 
 def parse_service_list(spec):
-    """'25,smtp' or [25, "smtp"] -> {25, "smtp"}."""
+    """Ports and names, with optional reasons -> {entry: reason or None}.
+
+    Takes '25,smtp,*.example.com', [25, "smtp"], or {"wget": "why"} (from a
+    config table). Names may be shell-style patterns (*, ?, [...]).
+    """
     if spec is None:
-        return set()
-    items = spec.split(",") if isinstance(spec, str) else spec
-    out = set()
-    for item in items:
-        item = str(item).strip()
-        if item:
-            out.add(int(item) if item.isdigit() else item.lower())
+        return {}
+    if isinstance(spec, dict):
+        pairs = spec.items()
+    else:
+        items = spec.split(",") if isinstance(spec, str) else spec
+        pairs = ((i, None) for i in items)
+    out = {}
+    for item, reason in pairs:
+        if str(item).strip():
+            out[_service_entry(item)] = reason or None
     return out
 
 
+def service_match(res, services):
+    """The entry a result matches, or None. Ports and exact names win over globs."""
+    name = res.service.lower().rstrip(".")
+    if res.port in services:
+        return res.port
+    if name in services:
+        return name
+    for entry in services:
+        if isinstance(entry, str) and fnmatch.fnmatchcase(name, entry):
+            return entry
+    return None
+
+
+def service_matches(res, services):
+    return service_match(res, services) is not None
+
+
+def mark_pq_exempt(results, services):
+    for r in results:
+        if r.verdict != "NOT PQ-ready":
+            continue
+        entry = service_match(r, services)
+        if entry is not None:
+            r.pq_exempt = True
+            r.pq_exempt_match = str(entry)
+            r.pq_exempt_reason = services[entry] or ""
+            if r.pq_exempt_reason in r.notes:
+                r.notes.remove(r.pq_exempt_reason)  # the exceptions list says it
+
+
 def mark_opportunistic(res, services):
-    if res.port in services or res.service.lower() in services:
+    entry = service_match(res, services)
+    if entry is not None:
         res.opportunistic = True
-        res.notes.append(
-            "opportunistic service: weak crypto and fallbacks expected "
-            "(the alternative is often plaintext)"
+        res.opportunistic_match = str(entry)
+        res.opportunistic_reason = services[entry] or ""
+
+
+ALLOW_SETTINGS = {"rule": "weak_crypto_allow_rules", "algorithm": "weak_crypto_allow_algorithms"}
+
+
+def exceptions(r, weak=True):
+    """What config excused for a result: [(what, matched setting entry, reason)].
+
+    With weak=False, allowed weak items are left out (the weak table shows them).
+    """
+    out = []
+    if r.pq_exempt:
+        out.append(
+            ("NOT PQ-ready allowed", f"pq_exempt_services: {r.pq_exempt_match}", r.pq_exempt_reason)
         )
+    if r.opportunistic:
+        out.append(
+            (
+                "opportunistic: weak crypto and fallbacks expected",
+                f"opportunistic_services: {r.opportunistic_match}",
+                r.opportunistic_reason,
+            )
+        )
+    allowed = {}  # (label, reason) -> items
+    for w in r.weak_reasons if weak else []:
+        if w.get("allowed"):
+            allowed.setdefault((w["allowed"], w.get("allowed_reason")), []).append(w["item"])
+    for (label, reason), items in allowed.items():
+        kind, _, name = label.partition(" ")
+        what = "weak crypto allowed: " + ", ".join(dict.fromkeys(items))
+        out.append((what, f"{ALLOW_SETTINGS.get(kind, kind)}: {name}", reason or ""))
+    return out
 
 
 def unreachable_result(port, state):
@@ -1147,6 +1239,8 @@ COLORS = {
     "ERROR": "35",
     "CLOSED": "2",
     "FILTERED": "2",
+    "UNSIGNED": "31",
+    "BOGUS": "1;31",
 }
 
 
@@ -1238,7 +1332,8 @@ def render_plain(results, verbose, color, view=HOST_VIEW):
         return f"\033[{code}m{s}\033[0m" if color else s
 
     for r in results:
-        head = c(COLORS.get(r.verdict, "0"), r.verdict)
+        code = "33" if verdict_style(r) == "yellow" else COLORS.get(r.verdict, "0")
+        head = c(code, verdict_label(r))
         if r.weak:
             head += ", " + (
                 c("33", "weak crypto allowed (opportunistic)")
@@ -1258,12 +1353,14 @@ def render_plain(results, verbose, color, view=HOST_VIEW):
             print(f"      {k + ':':<22} {v}")
         for n in r.notes:
             print(f"      note: {n}")
+        for what, matched, reason in exceptions(r, weak=False):
+            print(f"      exception: {what} [{matched}]" + (f": {reason}" if reason else ""))
         if r.weak_reasons:
             print("      weak:")
             for w in r.weak_reasons:
                 tag = f" [{w.get('rule') or 'threshold'}]"
                 if w.get("allowed"):
-                    tag += f" (allowed by {w['allowed']})"
+                    tag += f" ({allowed_text(w)})"
                 print(f"        - {w['item']}: {w['why']}{tag}")
         if r.cnsa2 and r.cnsa2["gaps"]:
             print("      CNSA 2.0 gaps:")
@@ -1281,11 +1378,30 @@ RICH_STYLES = {
     "ERROR": "magenta",
     "CLOSED": "dim",
     "FILTERED": "dim",
+    "UNSIGNED": "red",
+    "BOGUS": "bold red",
 }
 
 
+def allowed_text(w):
+    """'allowed by rule cbc: legacy appliance' for a weak item allowed by config."""
+    reason = w.get("allowed_reason")
+    return f"allowed by {w['allowed']}" + (f": {reason}" if reason else "")
+
+
+def verdict_style(r):
+    """Exempt NOT PQ-ready services are yellow, unless weak crypto counts."""
+    if r.pq_exempt and (not r.weak or r.opportunistic):
+        return "yellow"
+    return RICH_STYLES.get(r.verdict, "")
+
+
+def verdict_label(r):
+    return r.verdict + (" (allowed)" if r.pq_exempt else "")
+
+
 def verdict_text(r):
-    t = Text(r.verdict, style=RICH_STYLES.get(r.verdict, ""))
+    t = Text(verdict_label(r), style=verdict_style(r))
     if r.weak and r.opportunistic:
         t.append(", weak crypto allowed (opportunistic)", style="yellow")
     elif r.weak:
@@ -1301,8 +1417,10 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
     cnsa = any(r.cnsa2 is not None for r in results)
     if cnsa:
         t.add_column("CNSA 2.0", no_wrap=True)
+    notes_col = verbose and any(r.notes or r.error for r in results)
     if verbose:
         t.add_column("Weak crypto", style="red", overflow="fold")
+    if notes_col:
         t.add_column("Notes", style="dim", overflow="fold")
     for r in results:
         cells = [fn(r) for _, fn, _, _ in view.columns] + [verdict_text(r)]
@@ -1314,8 +1432,9 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
             else:
                 cells.append(Text("not compliant", style="red"))
         if verbose:
-            notes = ([f"error: {r.error}"] if r.error else []) + r.notes
-            cells += [", ".join(r.weak_items()), "; ".join(notes)]
+            cells.append(", ".join(r.weak_items()))
+        if notes_col:
+            cells.append("; ".join(([f"error: {r.error}"] if r.error else []) + r.notes))
         t.add_row(*cells)
     console.print(t)
     if not verbose:
@@ -1324,7 +1443,8 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
     for r in results:
         rows = detail_rows(r)
         gaps = (r.cnsa2 or {}).get("gaps", [])
-        if not (rows or r.weak_reasons or gaps):
+        excused = exceptions(r, weak=False)
+        if not (rows or r.weak_reasons or gaps or excused):
             continue
         g = Table.grid(padding=(0, 2))
         g.add_column(style="bold", no_wrap=True)
@@ -1332,6 +1452,14 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
         for k, v in rows:
             g.add_row(k, v)
         parts = [g]
+        if excused:
+            x = Table(box=box.SIMPLE_HEAD, header_style="bold yellow", expand=True)
+            x.add_column("Exception", overflow="fold")
+            x.add_column("Matched", style="dim", overflow="fold")
+            x.add_column("Reason", overflow="fold")
+            for what, matched, reason in excused:
+                x.add_row(what, matched, reason or Text("-", style="dim"))
+            parts.append(x)
         if r.weak_reasons:
             w = Table(box=box.SIMPLE_HEAD, header_style="bold red", expand=True)
             w.add_column("Weak item", no_wrap=True)
@@ -1341,7 +1469,7 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
                 if reason.get("allowed"):
                     w.add_row(
                         Text(reason["item"], style="dim"),
-                        Text(f"{reason['why']} (allowed by {reason['allowed']})", style="dim"),
+                        Text(f"{reason['why']} ({allowed_text(reason)})", style="dim"),
                         reason.get("rule") or "threshold",
                     )
                 else:
@@ -1363,7 +1491,7 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
                 Group(*parts),
                 title=head,
                 title_align="left",
-                border_style=RICH_STYLES.get(r.verdict, "").replace("bold ", "") or "white",
+                border_style=verdict_style(r).replace("bold ", "") or "white",
             )
         )
 
@@ -1400,6 +1528,11 @@ class Output:
             print(msg)
 
     def emit(self, title, results, meta, view=HOST_VIEW):
+        try:
+            exempt = parse_service_list(self.args.pq_exempt_services)
+        except ValueError:
+            sys.exit("error: --pq-exempt takes ports and names, e.g. 25,wget,*.example.com")
+        mark_pq_exempt(results, exempt)
         if self.args.json:
             print(json.dumps({**meta, "results": [asdict(r) for r in results]}, indent=2))
             return False
@@ -1428,12 +1561,43 @@ CONFIG_KEYS = {
     "include_plaintext_ports": bool,
     "user_config": bool,
     "clients": str,
-    "opportunistic_services": list,
-    "weak_crypto_allow_rules": list,
-    "weak_crypto_allow_algorithms": list,
+    "opportunistic_services": (list, dict),
+    "pq_exempt_services": (list, dict),
+    "weak_crypto_allow_rules": (list, dict),
+    "weak_crypto_allow_algorithms": (list, dict),
     "tls_min_version": (str, float),
     "rsa_min_bits": int,
     "dh_min_bits": int,
+    "resolver": str,
+}
+# Settings every mode uses; the rest belong to particular modes. A key in a mode's
+# table ([pqc-scan.host] etc.) must be one that mode uses. At the top level, a key
+# applies to every mode that uses it.
+SHARED_CONFIG_KEYS = {
+    "color",
+    "openssl",
+    "pq_exempt_services",
+    "weak_crypto_allow_rules",
+    "weak_crypto_allow_algorithms",
+    "tls_min_version",
+    "rsa_min_bits",
+    "dh_min_bits",
+}
+MODE_CONFIG_KEYS = {
+    "host": SHARED_CONFIG_KEYS
+    | {
+        "ports",
+        "cnsa2",
+        "strict_tls_certs",
+        "timeout",
+        "jobs",
+        "ssh_auth_probe",
+        "include_plaintext_ports",
+        "opportunistic_services",
+    },
+    "local-clients": SHARED_CONFIG_KEYS
+    | {"clients", "user_config", "cnsa2", "strict_tls_certs", "timeout"},
+    "domain": SHARED_CONFIG_KEYS | {"resolver", "timeout"},
 }
 
 
@@ -1442,10 +1606,33 @@ def config_paths():
     return ["/etc/pqc-utils/config.toml", os.path.join(xdg, "pqc-utils", "config.toml")]
 
 
+def _check_config_value(path, where, key, val, allowed):
+    want = CONFIG_KEYS.get(key)
+    if want is None or key not in allowed:
+        hint = ""
+        if want is not None:
+            modes = [m for m, keys in MODE_CONFIG_KEYS.items() if key in keys]
+            hint = f"; it belongs in [{CONFIG_SECTION}] or [{CONFIG_SECTION}.{modes[0]}]"
+        sys.exit(f"error: {path}: unknown key {key!r} in [{where}]{hint}")
+    if not isinstance(val, want) or (want is not bool and isinstance(val, bool)):
+        sys.exit(f"error: {path}: {key} has the wrong type ({type(val).__name__})")
+    if isinstance(val, list) and not all(
+        isinstance(v, (int, str)) and not isinstance(v, bool) for v in val
+    ):
+        sys.exit(f"error: {path}: {key} must be a list of ports and names")
+    if isinstance(val, dict) and not all(isinstance(v, str) for v in val.values()):
+        sys.exit(f"error: {path}: {key}: each port or name must map to a reason (a string)")
+
+
 def load_config(explicit=None):
-    """Merge the [pqc-scan] sections of the config files; later files win."""
+    """Merge the [pqc-scan] sections of the config files; later files win.
+
+    Returns the top-level settings, plus a dict per mode table, e.g.
+    {"timeout": 5, "domain": {"pq_exempt_services": ["*"]}}.
+    """
     paths = [explicit] if explicit else [p for p in config_paths() if os.path.exists(p)]
     merged = {}
+    top_keys = set(CONFIG_KEYS)
     for path in paths:
         try:
             with open(path, "rb") as f:
@@ -1458,20 +1645,37 @@ def load_config(explicit=None):
         if not isinstance(section, dict):
             sys.exit(f"error: {path}: [{CONFIG_SECTION}] must be a table")
         for key, val in section.items():
-            want = CONFIG_KEYS.get(key)
-            if want is None:
+            if key in MODE_CONFIG_KEYS:
+                if not isinstance(val, dict):
+                    sys.exit(f"error: {path}: {CONFIG_SECTION}.{key} must be a table")
+                for k, v in val.items():
+                    where = f"{CONFIG_SECTION}.{key}"
+                    _check_config_value(path, where, k, v, MODE_CONFIG_KEYS[key])
+                    merged.setdefault(key, {})[k] = v
+                continue
+            if isinstance(val, dict) and key not in CONFIG_KEYS:
                 sys.exit(
-                    f"error: {path}: unknown key {key!r} in [{CONFIG_SECTION}] "
-                    f"(valid: {', '.join(CONFIG_KEYS)})"
+                    f"error: {path}: unknown table [{CONFIG_SECTION}.{key}] "
+                    f"(modes: {', '.join(MODE_CONFIG_KEYS)})"
                 )
-            if not isinstance(val, want) or (want is not bool and isinstance(val, bool)):
-                sys.exit(f"error: {path}: {key} has the wrong type ({type(val).__name__})")
-            if want is list and not all(
-                isinstance(v, (int, str)) and not isinstance(v, bool) for v in val
-            ):
-                sys.exit(f"error: {path}: {key} must be a list of ports and service names")
+            _check_config_value(path, CONFIG_SECTION, key, val, top_keys)
             merged[key] = val
     return merged
+
+
+def mode_defaults(config, mode):
+    """Config defaults for one mode: top-level keys it uses, then its own table."""
+    keys = MODE_CONFIG_KEYS.get(mode, SHARED_CONFIG_KEYS)
+    out = {k: v for k, v in config.items() if k in keys}
+    out.update(config.get(mode, {}))
+    return out
+
+
+def _as_reasons(v):
+    """A list, 'a,b' string or {name: reason} table -> {name: reason or None}."""
+    if isinstance(v, dict):
+        return {str(k).strip(): (r or None) for k, r in v.items() if str(k).strip()}
+    return dict.fromkeys(_as_list(v))
 
 
 def _as_list(v):
@@ -1502,11 +1706,11 @@ def known_algorithms():
 
 
 def policy_from_args(args):
-    rules = _as_list(args.weak_crypto_allow_rules)
+    rules = _as_reasons(args.weak_crypto_allow_rules)
     unknown = [r for r in rules if r not in RULES]
     if unknown:
         sys.exit(f"error: unknown weak-crypto rule(s) {', '.join(unknown)} (see `pqc-scan rules`)")
-    algs = _as_list(args.weak_crypto_allow_algorithms)
+    algs = _as_reasons(args.weak_crypto_allow_algorithms)
     if algs:
         known = known_algorithms()
         for a in algs:
@@ -1523,11 +1727,17 @@ def policy_from_args(args):
         if getattr(args, name) <= 0:
             sys.exit(f"error: {name} must be positive")
     return WeakPolicy(
-        allow_rules=frozenset(rules),
-        allow_algorithms=frozenset(algs),
+        allow_rules=rules,
+        allow_algorithms=algs,
         tls_min_version=tls_min,
         rsa_min_bits=args.rsa_min_bits,
         dh_min_bits=args.dh_min_bits,
+    )
+
+
+def _algs_text():
+    return ", ".join(
+        a + (f" ({why})" if why else "") for a, why in sorted(POLICY.allow_algorithms.items())
     )
 
 
@@ -1537,14 +1747,19 @@ def cmd_rules(args):
             json.dumps(
                 {
                     "rules": [
-                        {"id": r, "description": d, "allowed": r in POLICY.allow_rules}
+                        {
+                            "id": r,
+                            "description": d,
+                            "allowed": r in POLICY.allow_rules,
+                            "allowed_reason": POLICY.allow_rules.get(r),
+                        }
                         for r, d in RULES.items()
                     ],
                     "thresholds": {
                         k: {"default": dflt, "current": getattr(POLICY, k), "description": d}
                         for k, (dflt, d) in THRESHOLDS.items()
                     },
-                    "allowed_algorithms": sorted(POLICY.allow_algorithms),
+                    "allowed_algorithms": dict(sorted(POLICY.allow_algorithms.items())),
                 },
                 indent=2,
             )
@@ -1555,10 +1770,14 @@ def cmd_rules(args):
         t = Table(title="weak-crypto rules", box=box.ROUNDED, title_justify="left")
         t.add_column("Rule", style="cyan", no_wrap=True)
         t.add_column("Covers", overflow="fold")
-        t.add_column("Status", no_wrap=True)
+        t.add_column("Status", overflow="fold", max_width=40)
         for r, d in RULES.items():
-            allowed = r in POLICY.allow_rules
-            t.add_row(r, d, Text("allowed", "yellow") if allowed else Text("flagged", "red"))
+            if r in POLICY.allow_rules:
+                why = POLICY.allow_rules[r]
+                status = Text("allowed" + (f": {why}" if why else ""), "yellow")
+            else:
+                status = Text("flagged", "red")
+            t.add_row(r, d, status)
         con.print(t)
         t = Table(title="thresholds", box=box.ROUNDED, title_justify="left")
         t.add_column("Setting", style="cyan", no_wrap=True)
@@ -1570,72 +1789,96 @@ def cmd_rules(args):
             t.add_row(k, d, str(dflt), Text(str(cur), "yellow" if str(cur) != str(dflt) else ""))
         con.print(t)
         if POLICY.allow_algorithms:
-            con.print("allowed algorithms: " + ", ".join(sorted(POLICY.allow_algorithms)))
+            con.print("allowed algorithms: " + _algs_text())
         return
     for r, d in RULES.items():
-        print(f"  {r:<18} {'allowed' if r in POLICY.allow_rules else 'flagged':<8} {d}")
+        why = POLICY.allow_rules.get(r)
+        status = "allowed" if r in POLICY.allow_rules else "flagged"
+        print(f"  {r:<18} {status:<8} {d}" + (f" (allowed: {why})" if why else ""))
     print()
     for k, (dflt, d) in THRESHOLDS.items():
         print(f"  {k:<18} {getattr(POLICY, k)!s:<8} {d} (default {dflt})")
     if POLICY.allow_algorithms:
-        print("\n  allowed algorithms: " + ", ".join(sorted(POLICY.allow_algorithms)))
+        print("\n  allowed algorithms: " + _algs_text())
 
 
 MODES_EPILOG = """modes:
   host           scan the TCP services on one host (pqc-scan host --help)
   local-clients  check this machine's TLS and SSH clients (pqc-scan local-clients --help)
+  domain         check a zone's DNSSEC (pqc-scan domain --help)
   rules          list the weak-crypto rule IDs and thresholds
 """
 
 
 def build_parser(config=None):
     """Build the CLI parser. `config` (from load_config) supplies defaults."""
-    common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    common.add_argument(
-        "--config",
-        help="config file (default: /etc/pqc-utils/config.toml, then "
-        "~/.config/pqc-utils/config.toml; settings go in a [pqc-scan] section)",
-    )
-    common.add_argument("-v", "--verbose", action="store_true")
-    common.add_argument("--json", action="store_true", help="JSON output")
-    common.add_argument("--color", action=argparse.BooleanOptionalAction, default=True)
-    common.add_argument("--openssl", default="openssl", help="path to openssl binary")
-    wc = common.add_argument_group(
-        "weak crypto policy", "what counts as weak crypto (see `pqc-scan rules`)"
-    )
-    wc.add_argument(
-        "--allow-rules",
-        dest="weak_crypto_allow_rules",
-        metavar="RULES",
-        default=[],
-        help="rule IDs not to flag, e.g. ecc-256,cbc (replaces weak_crypto_allow_rules)",
-    )
-    wc.add_argument(
-        "--allow-algorithms",
-        dest="weak_crypto_allow_algorithms",
-        metavar="ALGS",
-        default=[],
-        help="exact algorithm names not to flag, e.g. hmac-sha1-etm@openssh.com "
-        "(replaces weak_crypto_allow_algorithms)",
-    )
-    wc.add_argument(
-        "--tls-min-version",
-        choices=list(TLS_MIN_VERSIONS),
-        default=THRESHOLDS["tls_min_version"][0],
-        help="lowest TLS version not flagged (default: %(default)s)",
-    )
-    wc.add_argument(
-        "--rsa-min-bits",
-        type=int,
-        default=THRESHOLDS["rsa_min_bits"][0],
-        help="smallest RSA key not flagged (default: %(default)s)",
-    )
-    wc.add_argument(
-        "--dh-min-bits",
-        type=int,
-        default=THRESHOLDS["dh_min_bits"][0],
-        help="smallest finite-field DH group not flagged (default: %(default)s)",
-    )
+
+    def make_common():
+        # A fresh parent per mode: subparsers built from one parent share its
+        # option objects, so set_defaults on one mode would change them all.
+        common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        common.add_argument(
+            "--config",
+            help="config file (default: /etc/pqc-utils/config.toml, then "
+            "~/.config/pqc-utils/config.toml; settings go in a [pqc-scan] section)",
+        )
+        common.add_argument("-v", "--verbose", action="store_true")
+        common.add_argument("--json", action="store_true", help="JSON output")
+        common.add_argument("--color", action=argparse.BooleanOptionalAction, default=True)
+        common.add_argument("--openssl", default="openssl", help="path to openssl binary")
+        common.add_argument(
+            "--pq-exempt",
+            dest="pq_exempt_services",
+            metavar="SERVICES",
+            default=[],
+            help="ports or names (services, clients or zones) allowed to be NOT PQ-ready; "
+            "they're reported as 'NOT PQ-ready (allowed)' (replaces pq_exempt_services; "
+            "default: none, or '*' in domain mode)",
+        )
+        common.add_argument(
+            "--no-pq-exempt",
+            dest="pq_exempt_services",
+            action="store_const",
+            const=[],
+            help="ignore pq_exempt_services from the config file",
+        )
+        wc = common.add_argument_group(
+            "weak crypto policy", "what counts as weak crypto (see `pqc-scan rules`)"
+        )
+        wc.add_argument(
+            "--allow-rules",
+            dest="weak_crypto_allow_rules",
+            metavar="RULES",
+            default=[],
+            help="rule IDs not to flag, e.g. ecc-256,cbc (replaces weak_crypto_allow_rules)",
+        )
+        wc.add_argument(
+            "--allow-algorithms",
+            dest="weak_crypto_allow_algorithms",
+            metavar="ALGS",
+            default=[],
+            help="exact algorithm names not to flag, e.g. hmac-sha1-etm@openssh.com "
+            "(replaces weak_crypto_allow_algorithms)",
+        )
+        wc.add_argument(
+            "--tls-min-version",
+            choices=list(TLS_MIN_VERSIONS),
+            default=THRESHOLDS["tls_min_version"][0],
+            help="lowest TLS version not flagged (default: %(default)s)",
+        )
+        wc.add_argument(
+            "--rsa-min-bits",
+            type=int,
+            default=THRESHOLDS["rsa_min_bits"][0],
+            help="smallest RSA key not flagged (default: %(default)s)",
+        )
+        wc.add_argument(
+            "--dh-min-bits",
+            type=int,
+            default=THRESHOLDS["dh_min_bits"][0],
+            help="smallest finite-field DH group not flagged (default: %(default)s)",
+        )
+        return common
 
     ap = argparse.ArgumentParser(
         prog="pqc-scan",
@@ -1648,7 +1891,7 @@ def build_parser(config=None):
 
     h = sub.add_parser(
         "host",
-        parents=[common],
+        parents=[make_common()],
         help="scan the TCP services on one host",
         description="Scan the TCP services on one host and report PQ readiness.",
         allow_abbrev=False,
@@ -1711,7 +1954,7 @@ def build_parser(config=None):
     )
     lc = sub.add_parser(
         "local-clients",
-        parents=[common],
+        parents=[make_common()],
         help="check this machine's TLS and SSH clients",
         description="Check how PQ-ready this machine's TLS and SSH clients are: what "
         "openssl, curl, wget, gnutls-cli and Python actually offer, and the OpenSSH "
@@ -1744,9 +1987,24 @@ def build_parser(config=None):
     )
     lc.add_argument("-t", "--timeout", type=float, default=10.0, help="per-client timeout")
 
+    dm = sub.add_parser(
+        "domain",
+        parents=[make_common()],
+        help="check a zone's DNSSEC",
+        description="Check a zone's DNSSEC: key and signature algorithms from every "
+        "authoritative nameserver, and the DS records at the parent.",
+        allow_abbrev=False,
+    )
+    dm.add_argument("zone", help="the zone, e.g. example.com")
+    dm.set_defaults(pq_exempt_services=DEFAULT_PQ_EXEMPT["domain"])
+    dm.add_argument(
+        "--resolver", help="recursive resolver for NS, DS and validation lookups (default: system)"
+    )
+    dm.add_argument("-t", "--timeout", type=float, default=5.0, help="per-query timeout")
+
     rl = sub.add_parser(
         "rules",
-        parents=[common],
+        parents=[make_common()],
         help="list the weak-crypto rule IDs and thresholds",
         description="List the weak-crypto rule IDs and thresholds, and the current "
         "settings after the config file and flags.",
@@ -1755,8 +2013,8 @@ def build_parser(config=None):
 
     # Defaults on the top-level parser don't reach subcommand options.
     if config:
-        for p in (h, lc, rl):
-            p.set_defaults(**config)
+        for name, p in (("host", h), ("local-clients", lc), ("domain", dm), ("rules", rl)):
+            p.set_defaults(**mode_defaults(config, name))
     return ap
 
 
@@ -1772,6 +2030,10 @@ def main(argv=None):
         cmd_rules(args)
     elif args.mode == "host":
         cmd_host(args)
+    elif args.mode == "domain":
+        from pqc_utils.domain import cmd_domain
+
+        cmd_domain(args)
     elif args.mode == "local-clients":
         from pqc_utils.clients import cmd_local_clients
 

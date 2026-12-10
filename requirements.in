@@ -1,1 +1,2 @@
 rich>=13
+dnspython>=2.6

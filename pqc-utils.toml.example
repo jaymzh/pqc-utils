@@ -3,11 +3,46 @@
 # pqc-scan reads /etc/pqc-utils/config.toml, then ~/.config/pqc-utils/config.toml
 # (or $XDG_CONFIG_HOME/pqc-utils/config.toml); later files win, and command-line
 # flags win over both. Use --config PATH to read a single specific file instead.
+#
+# Settings in [pqc-scan] apply to every mode that uses them. Each mode also has
+# its own table, [pqc-scan.host], [pqc-scan.local-clients] and [pqc-scan.domain],
+# which can hold that mode's settings and override any shared one for it. A key
+# in a mode's table must be one that mode uses.
 
 [pqc-scan]
+# Things allowed to be NOT PQ-ready: ports, or names of services, clients or
+# zones; shell wildcards work. They're reported as "NOT PQ-ready (allowed)", in
+# yellow unless they also allow weak crypto. Usually set per mode; see below.
+# Empty by default, except in domain mode. Setting it here replaces the domain
+# default too, unless [pqc-scan.domain] sets its own.
+# pq_exempt_services = []
+
+# What counts as weak crypto. `pqc-scan rules` lists the rule IDs and shows
+# the current settings.
+#   Thresholds, for ordered things; at or above isn't flagged:
+# tls_min_version = "1.2"
+# rsa_min_bits = 3072
+# dh_min_bits = 3072
+#   Whole categories not to flag:
+# weak_crypto_allow_rules = ["ecc-256"]
+#   Exact algorithms not to flag:
+# weak_crypto_allow_algorithms = ["hmac-sha1-etm@openssh.com"]
+#   Either list can instead be a table of reasons; see the end of this section.
+
+# color = true
+# openssl = "/usr/bin/openssl"
+
+# A table of reasons, in place of the weak_crypto_allow_rules list above. Reasons
+# show with -v, in JSON and in `pqc-scan rules`. (It's a TOML table, so it must
+# come after the plain keys of [pqc-scan].)
+# [pqc-scan.weak_crypto_allow_rules]
+# ecc-256 = "load balancer can't do P-384 yet; NET-123"
+
+[pqc-scan.host]
 # TLS is PQ-hardened only with a PQ certificate chain all the way up, and no
 # classical certificate offered alongside it. When false, a strong classical
-# chain doesn't stop a service from being PQ-hardened.
+# chain doesn't stop a service from being PQ-hardened. (Also used by
+# local-clients, for the signature algorithms clients accept.)
 # strict_tls_certs = false
 
 # Also check each service against NSA's CNSA 2.0 suite.
@@ -26,21 +61,34 @@
 # names, as shown in the Service column ("smtp" is port 25, not 587). They're
 # still checked, but "weak crypto allowed" is marked as expected, not flagged.
 # Setting this replaces the default; use [] to treat every service strictly.
+# Like pq_exempt_services, it can be a table of reasons instead of a list.
 # opportunistic_services = [25]
-
-# What counts as weak crypto. `pqc-scan rules` lists the rule IDs and shows
-# the current settings.
-#   Thresholds, for ordered things; at or above isn't flagged:
-# tls_min_version = "1.2"
-# rsa_min_bits = 3072
-# dh_min_bits = 3072
-#   Whole categories not to flag:
-# weak_crypto_allow_rules = ["ecc-256"]
-#   Exact algorithms not to flag:
-# weak_crypto_allow_algorithms = ["hmac-sha1-etm@openssh.com"]
 
 # ports = "22,443,993"
 # timeout = 8.0
 # jobs = 8
-# color = true
-# openssl = "/usr/bin/openssl"
+
+[pqc-scan.local-clients]
+# clients = "ssh,curl,openssl"
+# user_config = false
+# cnsa2 = false
+# timeout = 10.0
+#   e.g. clients whose TLS library has no ML-KEM yet. A plain list works:
+# pq_exempt_services = ["wget", "gnutls-cli"]
+
+# Or, to record why, a table of reasons (shown with -v, and in JSON). This
+# replaces the list form above; use one or the other.
+# [pqc-scan.local-clients.pq_exempt_services]
+# wget = "Debian's wget uses GnuTLS, which has no ML-KEM yet"
+# "gnutls*" = "waiting on GnuTLS 3.9"
+
+[pqc-scan.domain]
+# Recursive resolver (default: the system's).
+# resolver = "9.9.9.9"
+# timeout = 5.0
+#   No PQ DNSSEC algorithm is standardized yet, so every zone is exempt by
+#   default (as {"*" = "no PQ DNSSEC algorithm is standardized yet"}). Set []
+#   to flag zones as NOT PQ-ready anyway:
+# pq_exempt_services = []
+#   Many zones still sign with RSA-2048:
+# rsa_min_bits = 2048

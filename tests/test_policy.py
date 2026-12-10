@@ -87,7 +87,7 @@ def test_policy_from_args():
             rsa_min_bits=2048,
         )
     )
-    assert p.allow_rules == {"ecc-256", "cbc"}
+    assert set(p.allow_rules) == {"ecc-256", "cbc"}
     assert p.tls_min_version == "1.1" and p.rsa_min_bits == 2048
 
 
@@ -123,4 +123,59 @@ def test_config_types(tmp_path):
     cfg = scan.load_config(str(path))
     a = scan.build_parser(cfg).parse_args(["host", "example.com"])
     p = scan.policy_from_args(a)
-    assert p.allow_rules == {"ecc-256"} and p.dh_min_bits == 2048
+    assert set(p.allow_rules) == {"ecc-256"} and p.dh_min_bits == 2048
+
+
+def test_allow_reasons_from_config(tmp_path, policy, monkeypatch):
+    monkeypatch.setattr(scan, "known_algorithms", lambda: {"hmac-sha1-etm@openssh.com"})
+    path = tmp_path / "c.toml"
+    path.write_text(
+        "[pqc-scan.weak_crypto_allow_rules]\n"
+        'ecc-256 = "waiting on P-384 support in the load balancer"\n'
+        "[pqc-scan.host.weak_crypto_allow_algorithms]\n"
+        '"hmac-sha1-etm@openssh.com" = "old switch, replacing in Q3"\n'
+    )
+    cfg = scan.load_config(str(path))
+    p = scan.policy_from_args(scan.build_parser(cfg).parse_args(["host", "x"]))
+    assert p.allow_rules == {"ecc-256": "waiting on P-384 support in the load balancer"}
+    assert p.allow_algorithms == {"hmac-sha1-etm@openssh.com": "old switch, replacing in Q3"}
+    monkeypatch.setattr(scan, "POLICY", p)
+    r = scan.Result()
+    assert r.add_weak("x25519", "256-bit ECC", "ecc-256", "x25519") is False
+    w = r.weak_reasons[0]
+    assert w["allowed"] == "rule ecc-256" and "load balancer" in w["allowed_reason"]
+    r.add_weak("X25519", "256-bit ECC", "ecc-256", "X25519")
+    assert scan.exceptions(r) == [
+        (
+            "weak crypto allowed: x25519, X25519",
+            "weak_crypto_allow_rules: ecc-256",
+            "waiting on P-384 support in the load balancer",
+        )
+    ]
+    # domain mode doesn't see the host-only algorithm table
+    d = scan.policy_from_args(scan.build_parser(cfg).parse_args(["domain", "x"]))
+    assert d.allow_algorithms == {} and "ecc-256" in d.allow_rules
+
+
+def test_allow_list_has_no_reason(policy):
+    policy(allow_rules=["cbc"])
+    r = scan.Result()
+    r.add_weak("AES128-SHA", "CBC", "cbc")
+    assert r.weak_reasons[0]["allowed_reason"] is None
+    assert scan.allowed_text(r.weak_reasons[0]) == "allowed by rule cbc"
+
+
+def test_rules_mode_shows_reasons(capsys, monkeypatch):
+    monkeypatch.setattr(
+        scan,
+        "POLICY",
+        scan.WeakPolicy(allow_rules={"cbc": "legacy VPN"}, allow_algorithms={"x": None}),
+    )
+    a = scan.build_parser().parse_args(["rules", "--json"])
+    scan.cmd_rules(a)
+    import json
+
+    out = json.loads(capsys.readouterr().out)
+    cbc = next(r for r in out["rules"] if r["id"] == "cbc")
+    assert cbc["allowed"] and cbc["allowed_reason"] == "legacy VPN"
+    assert out["allowed_algorithms"] == {"x": None}
