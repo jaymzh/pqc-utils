@@ -39,6 +39,7 @@ jobs:
           pqc-scan --help
           pqc-scan host --help
           pqc-scan local-clients --help
+          pqc-scan domain --help
           pqc-scan rules
           ./bin/pqc-scan host --help
           python -m pqc_utils host --help

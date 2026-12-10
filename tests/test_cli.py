@@ -57,8 +57,47 @@ def test_opportunistic_default_includes_25():
 
 def test_opportunistic_override_and_disable():
     a = parse(["host", "example.com", "--opportunistic", "5269"])
-    assert scan.parse_service_list(a.opportunistic_services) == {5269}
+    assert set(scan.parse_service_list(a.opportunistic_services)) == {5269}
     a = parse(["host", "example.com", "--no-opportunistic"])
-    assert scan.parse_service_list(a.opportunistic_services) == set()
+    assert set(scan.parse_service_list(a.opportunistic_services)) == set()
     a = parse(["host", "example.com"], config={"opportunistic_services": []})
-    assert scan.parse_service_list(a.opportunistic_services) == set()
+    assert set(scan.parse_service_list(a.opportunistic_services)) == set()
+
+
+def test_pq_exempt_marks_only_not_ready():
+    results = [
+        scan.Result(port=25, service="smtp", verdict="NOT PQ-ready"),
+        scan.Result(port=443, service="https", verdict="NOT PQ-ready"),
+        scan.Result(service="wget", verdict="NOT PQ-ready"),
+        scan.Result(service="example.com", verdict="PQ-ready"),
+    ]
+    scan.mark_pq_exempt(results, scan.parse_service_list("25,WGET,example.com."))
+    assert [r.pq_exempt for r in results] == [True, False, True, False]
+
+
+def test_pq_exempt_rendering():
+    r = scan.Result(service="wget", verdict="NOT PQ-ready", pq_exempt=True)
+    assert scan.verdict_label(r) == "NOT PQ-ready (allowed)"
+    assert scan.verdict_style(r) == "yellow"
+    r.weak = True  # weak crypto that counts keeps it red
+    assert scan.verdict_style(r) != "yellow"
+    r.opportunistic = True  # ...unless the weak crypto is expected too
+    assert scan.verdict_style(r) == "yellow"
+
+
+def test_pq_exempt_cli_and_config():
+    a = parse(["local-clients", "--pq-exempt", "wget,gnutls-cli"])
+    assert set(scan.parse_service_list(a.pq_exempt_services)) == {"wget", "gnutls-cli"}
+    a = parse(["domain", "example.com"], config={"pq_exempt_services": ["example.com"]})
+    assert a.pq_exempt_services == ["example.com"]
+    a = parse(["host", "x", "--no-pq-exempt"], config={"pq_exempt_services": [25]})
+    assert a.pq_exempt_services == []
+
+
+def test_service_list_globs():
+    services = scan.parse_service_list("*.example.com, gnutls*")
+    sub = scan.Result(service="a.example.com.", verdict="NOT PQ-ready")
+    apex = scan.Result(service="example.com", verdict="NOT PQ-ready")
+    client = scan.Result(service="gnutls-cli", verdict="NOT PQ-ready")
+    assert scan.service_matches(sub, services) and scan.service_matches(client, services)
+    assert not scan.service_matches(apex, services)

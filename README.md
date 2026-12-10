@@ -82,8 +82,9 @@ first.
 ### Usage
 
 The first argument is the mode: `host` scans the TCP services on a hostname or
-IP address, `local-clients` checks this machine's clients (see below), and
-`rules` lists the weak-crypto rules and thresholds.
+IP address, `local-clients` checks this machine's clients, `domain` checks a
+zone's DNSSEC (see below), and `rules` lists the weak-crypto rules and
+thresholds.
 
 ```sh
 pip install .            # or: pip install -r requirements.txt && ./bin/pqc-scan ...
@@ -99,6 +100,50 @@ pqc-scan host 192.0.2.10 --cnsa2 -v
 Ports expected to be plaintext, like 80, are skipped. Services found to be
 plaintext are left out of the report. Use `--include-plaintext-ports` to
 include both.
+
+### Exceptions
+
+Several settings excuse things the scanner would otherwise flag: PQ exemptions,
+opportunistic services, and allowed weak crypto, all described below. With
+`-v`, each service's details show what was excused, which setting and entry
+matched, and the reason, if one was given. Allowed weak crypto appears, dimmed,
+in the service's weak-crypto list, with the rule or algorithm that allowed it
+and the reason.
+
+### PQ exemptions
+
+Some things can't be PQ-ready yet, such as a DNSSEC zone or a client whose TLS
+library has no ML-KEM. List them in `pq_exempt_services`, or with
+`--pq-exempt`, and a NOT PQ-ready verdict shows as **NOT PQ-ready (allowed)**,
+in yellow unless the service also allows weak crypto. Entries are ports or
+names (of services, clients or zones), and names can use shell-style
+wildcards. It's usually set per mode (see [Configuration](#configuration)).
+For example:
+
+```toml
+[pqc-scan.local-clients]
+pq_exempt_services = ["wget", "gnutls*"]
+```
+
+To record why something is exempt, use a table mapping each entry to a reason
+instead of a list. Reasons show up in `-v` output and in JSON
+(`pq_exempt_reason`). An exact name or port takes precedence over a glob:
+
+```toml
+[pqc-scan.local-clients.pq_exempt_services]
+wget = "Debian's wget uses GnuTLS, which has no ML-KEM yet"
+"gnutls*" = "waiting on GnuTLS 3.9"
+```
+
+A glob like `*.example.com` matches subzones but not `example.com` itself.
+
+It's empty by default, except in `domain` mode, where it's `*`, with the
+reason that no PQ DNSSEC algorithm is standardized yet, so no signed zone can
+be PQ-ready. Setting the list replaces that default, and `--no-pq-exempt`
+clears it, along with any list from the config file.
+
+The verdict itself doesn't change. JSON output reports `NOT PQ-ready`, with
+`"pq_exempt": true` beside it.
 
 ### Customizing weak crypto
 
@@ -121,6 +166,18 @@ weak_crypto_allow_rules = ["ecc-256"]
 weak_crypto_allow_algorithms = ["hmac-sha1-etm@openssh.com"]
 ```
 
+Like `pq_exempt_services`, either allow list can be a table of reasons instead
+of a list. Reasons show up in `-v` output, in JSON (`allowed_reason`) and in
+`pqc-scan rules`:
+
+```toml
+[pqc-scan.weak_crypto_allow_rules]
+ecc-256 = "load balancer can't do P-384 yet; NET-123"
+
+[pqc-scan.weak_crypto_allow_algorithms]
+"hmac-sha1-etm@openssh.com" = "old switch, replaced in Q3"
+```
+
 The flags are `--tls-min-version`, `--rsa-min-bits`, `--dh-min-bits`,
 `--allow-rules` and `--allow-algorithms`. As with other settings, a flag
 replaces the config file's value. Allowed items no longer count as weak, but
@@ -138,7 +195,21 @@ as expected rather than flagged.
 
 Set your own list with `--opportunistic 25,smtp` or `opportunistic_services` in
 the config file; either replaces the default. `--no-opportunistic`, or
-`opportunistic_services = []`, treats every service strictly.
+`opportunistic_services = []`, treats every service strictly. It applies only
+to `host` mode, so it's usually set under `[pqc-scan.host]`. Entries are ports
+or service names as shown in the Service column, and names can use shell-style
+wildcards.
+
+To record why a service is opportunistic, use a table mapping each entry to a
+reason instead of a list. Reasons show up in `-v` output and in JSON
+(`opportunistic_reason`).
+An exact name or port takes precedence over a glob:
+
+```toml
+[pqc-scan.host.opportunistic_services]
+25 = "MX-to-MX SMTP; the alternative is plaintext"
+5269 = "XMPP server-to-server"
+```
 
 ### Configuration
 
@@ -146,12 +217,26 @@ Defaults can be set in `/etc/pqc-utils/config.toml` and
 `~/.config/pqc-utils/config.toml`, under a `[pqc-scan]` section. Later files
 win, and command-line flags win over both; each on/off option has a `--no-…`
 form for overriding the config. See
-[`pqc-utils.toml.example`](pqc-utils.toml.example). For example:
+[`pqc-utils.toml.example`](pqc-utils.toml.example).
+
+Settings in `[pqc-scan]` apply to every mode that uses them. Each mode also has
+its own table, `[pqc-scan.host]`, `[pqc-scan.local-clients]` or
+`[pqc-scan.domain]`. A mode's table holds settings for that mode, and can
+override any shared setting just for that mode. A key in a mode's table must be
+one that mode uses, so `ports` under `[pqc-scan.domain]` is an error.
 
 ```toml
 [pqc-scan]
+weak_crypto_allow_rules = ["cbc"]
+
+[pqc-scan.host]
 strict_tls_certs = true
+
+[pqc-scan.domain]
+rsa_min_bits = 2048           # only for DNSSEC keys
 ```
+
+`pqc-scan rules` shows the shared settings.
 
 ### Limitations
 
@@ -187,6 +272,35 @@ By default only system-wide configuration applies: clients run with a scratch
 pqc-scan local-clients
 pqc-scan local-clients -v --clients ssh,curl
 pqc-scan local-clients --user-config --cnsa2
+```
+
+## pqc-scan domain
+
+`pqc-scan domain example.com` checks a zone's DNSSEC:
+
+* **Keys:** the zone's DNSKEYs, fetched from every authoritative nameserver,
+  with a note if the servers disagree, e.g. mid-rollover.
+* **Chain of trust:** the DS records at the parent, and whether each one
+  matches a published key.
+* **Signatures and denial:** which algorithms the RRSIGs use, and NSEC or
+  NSEC3, with a note when NSEC3 iterations or a salt go against RFC 9276.
+* **Validation:** whether your resolver validates the zone.
+
+A zone with no keys is **UNSIGNED**. One that validators reject is **BOGUS**:
+either no DS matches a published key, or the resolver answers SERVFAIL. Lookups
+use checking-disabled queries, so even a bogus zone is reported in full.
+
+No post-quantum DNSSEC algorithm has an IANA number yet, so signed zones come
+out NOT PQ-ready, shown by default as **NOT PQ-ready (allowed)** (see
+[PQ exemptions](#pq-exemptions)). Weak crypto, unsigned zones and bogus zones
+are still flagged. Keys using PRIVATEOID (254) with an ML-DSA or SLH-DSA OID
+count as PQ. The weak-crypto rules apply: algorithms 13 (ECDSA P-256) and 15
+(Ed25519) fall under `ecc-256`, 5 and 7 under `sha1-signatures`, RSA keys under
+`rsa_min_bits`, and SHA-1 DS digests under `sha1-ds`.
+
+```sh
+pqc-scan domain example.com -v
+pqc-scan domain example.com --resolver 9.9.9.9
 ```
 
 ## Development
