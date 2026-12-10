@@ -589,7 +589,7 @@ scan.DETAIL_HOOKS["ssh-client"] = _ssh_client_rows
 CLIENT_VIEW = scan.View(
     columns=[
         ("Client", lambda r: r.service, "cyan", "left"),
-        ("Library", lambda r: r.details.get("library", ""), "dim", "left"),
+        ("Library", lambda r: r.details.get("library", ""), "dim", "left", True),
     ],
     label=lambda r: r.service,
 )
