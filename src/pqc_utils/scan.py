@@ -1,24 +1,17 @@
 """
-pqc-scan: probe the TCP services on a host and report post-quantum readiness.
+pqc-scan: check post-quantum readiness of servers, local clients and DNSSEC zones.
 
-TLS services (direct or STARTTLS) are probed with `openssl s_client`, which
-must be OpenSSL >= 3.5 (for ML-KEM and ML-DSA). SSH is probed by reading the
-server's KEXINIT, plus the local ssh client and ssh-keyscan for the accepted
-user-key algorithms and the RSA host key size.
-
-Verdicts:
-  PQ-hardened   PQ only: TLS 1.3 with PQ key exchange only; SSH with PQ kex,
-                host keys and user keys only
+Each result gets a verdict:
+  PQ-hardened   PQ only, no classical fallbacks
   PQ-ready      PQ supported, but classical fallbacks accepted
-  NOT PQ-ready  no PQ key exchange
+  NOT PQ-ready  no PQ, or none that would be used in practice
 
-"weak crypto allowed!" is added when a service accepts legacy crypto (CBC,
-static RSA, SHA-1, ...), 256-bit elliptic curves (P-256, X25519, Ed25519; see
-https://words.filippo.io/nsa-advisory/), or RSA below 3072 bits.
+"weak crypto allowed!" is added when something weak is accepted, offered or
+published: legacy crypto (CBC, static RSA, SHA-1, ...), 256-bit elliptic curves
+(P-256, X25519, Ed25519; see https://words.filippo.io/nsa-advisory/), or keys
+and versions below the configured thresholds. `pqc-scan rules` lists them.
 
-Limitations: TCP only (no QUIC/DTLS). Only weak ciphers the local OpenSSL can
-still offer are detected (RC4, 3DES etc. are usually compiled out). Without
---sni, servers that need SNI may answer with a default vhost.
+Settings can also go in a config file; see --config in each mode's --help.
 """
 
 import argparse
@@ -1802,6 +1795,19 @@ def cmd_rules(args):
         print("\n  allowed algorithms: " + _algs_text())
 
 
+HOST_DESCRIPTION = """Scan the TCP services on one host and report PQ readiness.
+
+TLS services (direct or STARTTLS) are probed with `openssl s_client`, which
+must be OpenSSL >= 3.5 (for ML-KEM and ML-DSA). SSH is probed by reading the
+server's KEXINIT, plus the local ssh client and ssh-keyscan for the accepted
+user-key algorithms and the RSA host key size.
+
+Limitations: TCP only (no QUIC/DTLS). Only weak ciphers the local OpenSSL can
+still offer are detected (RC4, 3DES etc. are usually compiled out). Without
+--sni, servers that need SNI may answer with a default vhost.
+"""
+
+
 MODES_EPILOG = """modes:
   host           scan the TCP services on one host (pqc-scan host --help)
   local-clients  check this machine's TLS and SSH clients (pqc-scan local-clients --help)
@@ -1893,7 +1899,8 @@ def build_parser(config=None):
         "host",
         parents=[make_common()],
         help="scan the TCP services on one host",
-        description="Scan the TCP services on one host and report PQ readiness.",
+        description=HOST_DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
     h.add_argument("target", help="hostname or IP address")
