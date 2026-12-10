@@ -48,3 +48,29 @@ def test_bad_config(tmp_path, text):
 def test_explicit_missing_config(tmp_path):
     with pytest.raises(SystemExit):
         scan.load_config(str(tmp_path / "missing.toml"))
+
+
+def test_opportunistic_services_config(tmp_path):
+    path = write(tmp_path, '[pqc-scan]\nopportunistic_services = [25, "smtp"]\n')
+    assert scan.load_config(path) == {"opportunistic_services": [25, "smtp"]}
+
+
+@pytest.mark.parametrize("val", ["25", "[true]", "[1.5]"])
+def test_bad_opportunistic_services(tmp_path, val):
+    with pytest.raises(SystemExit):
+        scan.load_config(write(tmp_path, f"[pqc-scan]\nopportunistic_services = {val}\n"))
+
+
+def test_parse_service_list():
+    assert scan.parse_service_list("25, SMTP,") == {25, "smtp"}
+    assert scan.parse_service_list([25, "imaps"]) == {25, "imaps"}
+    assert scan.parse_service_list(None) == set()
+
+
+def test_mark_opportunistic():
+    r = scan.Result(port=25, service="smtp")
+    scan.mark_opportunistic(r, {25})
+    assert r.opportunistic and r.notes
+    r = scan.Result(port=587, service="submission")
+    scan.mark_opportunistic(r, {"smtp"})
+    assert not r.opportunistic

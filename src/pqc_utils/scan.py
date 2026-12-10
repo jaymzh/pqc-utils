@@ -360,6 +360,7 @@ class Result:
     verdict: str = "UNKNOWN"
     weak: bool = False
     weak_reasons: list = field(default_factory=list)
+    opportunistic: bool = False  # weak crypto/fallbacks expected (e.g. MX SMTP)
     details: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
     error: str = ""
@@ -824,7 +825,7 @@ def cnsa2_ssh_gaps(d):
 
 
 def check_cnsa2(res):
-    if res.verdict in ("NO CRYPTO", "NO TLS", "ERROR", "UNKNOWN"):
+    if res.verdict in ("NO CRYPTO", "NO TLS", "ERROR", "UNKNOWN", "CLOSED", "FILTERED"):
         return
     gaps = cnsa2_ssh_gaps(res.details) if res.protocol == "ssh" else cnsa2_tls_gaps(res.details)
     res.cnsa2 = {"compliant": not gaps, "gaps": gaps}
@@ -836,12 +837,55 @@ def check_cnsa2(res):
 PLAINTEXT_PORTS = {p for p, v in SERVICES.items() if v[1] == "plaintext"}
 
 
-def port_open(host, port, timeout):
+def port_state(host, port, timeout):
+    """'open', 'closed' (connection refused) or 'filtered' (timed out/unreachable)."""
     try:
         with socket.create_connection((host, port), timeout=timeout):
-            return True
+            return "open"
+    except ConnectionRefusedError:
+        return "closed"
     except OSError:
-        return False
+        return "filtered"
+
+
+# Services where weak crypto and fallbacks are the right call: refusing them
+# means falling back to plaintext (RFC 7435). Port 25 is MX-to-MX SMTP.
+DEFAULT_OPPORTUNISTIC_SERVICES = [25]
+
+
+def parse_service_list(spec):
+    """'25,smtp' or [25, "smtp"] -> {25, "smtp"}."""
+    if spec is None:
+        return set()
+    items = spec.split(",") if isinstance(spec, str) else spec
+    out = set()
+    for item in items:
+        item = str(item).strip()
+        if item:
+            out.add(int(item) if item.isdigit() else item.lower())
+    return out
+
+
+def mark_opportunistic(res, services):
+    if res.port in services or res.service.lower() in services:
+        res.opportunistic = True
+        res.notes.append(
+            "opportunistic service: weak crypto and fallbacks expected "
+            "(the alternative is often plaintext)"
+        )
+
+
+def unreachable_result(port, state):
+    """A row for a port that was asked for by name but couldn't be reached."""
+    res = Result(port=port, service=SERVICES.get(port, ("?",))[0], protocol="-")
+    res.verdict = state.upper()
+    if state == "closed":
+        res.notes.append("connection refused")
+    else:
+        res.notes.append("no response (firewalled, or blocked on the way)")
+        if port == 25:
+            res.notes.append("many ISPs and cloud providers block outbound port 25")
+    return res
 
 
 def sniff(host, port, timeout):
@@ -997,6 +1041,8 @@ COLORS = {
     "NO CRYPTO": "31",
     "NO TLS": "31",
     "ERROR": "35",
+    "CLOSED": "2",
+    "FILTERED": "2",
 }
 
 
@@ -1090,7 +1136,11 @@ def render_plain(results, verbose, color, view=HOST_VIEW):
     for r in results:
         head = c(COLORS.get(r.verdict, "0"), r.verdict)
         if r.weak:
-            head += ", " + c("1;31", "weak crypto allowed!")
+            head += ", " + (
+                c("33", "weak crypto allowed (opportunistic)")
+                if r.opportunistic
+                else c("1;31", "weak crypto allowed!")
+            )
         if r.cnsa2 is not None:
             ok = r.cnsa2["compliant"]
             head += "; CNSA 2.0 " + c("32" if ok else "31", "compliant" if ok else "not compliant")
@@ -1122,12 +1172,16 @@ RICH_STYLES = {
     "NO CRYPTO": "red",
     "NO TLS": "red",
     "ERROR": "magenta",
+    "CLOSED": "dim",
+    "FILTERED": "dim",
 }
 
 
 def verdict_text(r):
     t = Text(r.verdict, style=RICH_STYLES.get(r.verdict, ""))
-    if r.weak:
+    if r.weak and r.opportunistic:
+        t.append(", weak crypto allowed (opportunistic)", style="yellow")
+    elif r.weak:
         t.append(", weak crypto allowed!", style="bold red")
     return t
 
@@ -1255,6 +1309,7 @@ CONFIG_KEYS = {
     "include_plaintext_ports": bool,
     "user_config": bool,
     "clients": str,
+    "opportunistic_services": list,
 }
 
 
@@ -1287,6 +1342,10 @@ def load_config(explicit=None):
                 )
             if not isinstance(val, want) or (want is not bool and isinstance(val, bool)):
                 sys.exit(f"error: {path}: {key} has the wrong type ({type(val).__name__})")
+            if want is list and not all(
+                isinstance(v, (int, str)) and not isinstance(v, bool) for v in val
+            ):
+                sys.exit(f"error: {path}: {key} must be a list of ports and service names")
             merged[key] = val
     return merged
 
@@ -1356,6 +1415,22 @@ def build_parser(config=None):
         default=False,
         help="TLS is only PQ-hardened with a PQ certificate chain all the way up and "
         "no classical certificate offered (default: strong classical chains are fine)",
+    )
+    h.add_argument(
+        "--opportunistic",
+        dest="opportunistic_services",
+        metavar="SERVICES",
+        default=DEFAULT_OPPORTUNISTIC_SERVICES,
+        help="ports or service names where weak crypto and fallbacks are expected; "
+        "they're marked rather than flagged. Replaces the default "
+        f"({','.join(map(str, DEFAULT_OPPORTUNISTIC_SERVICES))}: MX-to-MX SMTP)",
+    )
+    h.add_argument(
+        "--no-opportunistic",
+        dest="opportunistic_services",
+        action="store_const",
+        const=[],
+        help="treat every service strictly, including the defaults",
     )
     h.add_argument("-t", "--timeout", type=float, default=8.0, help="per-connection timeout")
     h.add_argument("-j", "--jobs", type=int, default=8, help="services probed in parallel")
@@ -1462,18 +1537,21 @@ def cmd_host(args):
                 "(use --include-plaintext-ports)"
             )
 
+    # Ports named with --ports always get a row, reachable or not; for the
+    # default list and --all-ports, only open ports are shown.
+    explicit = bool(args.ports) and not args.all_ports
+    connect_timeout = args.timeout if explicit else min(args.timeout, 2)
     with status(f"Port-scanning {title}: {len(ports)} port(s)..."):
         with cf.ThreadPoolExecutor(max_workers=256) as ex:
-            open_ports = [
-                p
-                for p, ok in zip(
+            states = dict(
+                zip(
                     ports,
-                    ex.map(lambda p: port_open(host, p, min(args.timeout, 2)), ports),
+                    ex.map(lambda p: port_state(host, p, connect_timeout), ports),
                     strict=True,
                 )
-                if ok
-            ]
-    if not open_ports:
+            )
+    open_ports = [p for p in ports if states[p] == "open"]
+    if not open_ports and not explicit:
         note("No open ports found.")
     with status(f"Probing {len(open_ports)} open port(s): {', '.join(map(str, open_ports))}..."):
         with cf.ThreadPoolExecutor(max_workers=args.jobs) as ex:
@@ -1488,6 +1566,21 @@ def cmd_host(args):
                 f"hiding plaintext service(s) on {', '.join(map(str, hidden))} "
                 "(use --include-plaintext-ports)"
             )
+    try:
+        opportunistic = parse_service_list(args.opportunistic_services)
+    except ValueError:
+        sys.exit("error: --opportunistic takes ports and service names, e.g. 25,smtp")
+    for r in results:
+        mark_opportunistic(r, opportunistic)
+    if explicit:
+        results += [unreachable_result(p, st) for p, st in states.items() if st != "open"]
+        filtered = [p for p, st in states.items() if st == "filtered"]
+        if filtered and not args.verbose:
+            note(
+                f"no response on port(s) {', '.join(map(str, filtered))}"
+                + (" (many ISPs block outbound port 25)" if 25 in filtered else "")
+            )
+        results.sort(key=lambda r: r.port)
 
     meta = {"mode": "host", "target": args.target, "address": host, "sni": args.sni}
     if o.emit(title, results, meta) and args.verbose:

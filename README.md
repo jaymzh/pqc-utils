@@ -99,6 +99,18 @@ Ports expected to be plaintext, like 80, are skipped. Services found to be
 plaintext are left out of the report. Use `--include-plaintext-ports` to
 include both.
 
+### Opportunistic services
+
+Some services should accept weak crypto and classical fallbacks, because
+refusing them means falling back to plaintext. MX-to-MX SMTP on port 25 is the
+usual example (RFC 7435), and port 25 is treated this way by default. They're
+still checked and get their usual verdict, but "weak crypto allowed" is marked
+as expected rather than flagged.
+
+Set your own list with `--opportunistic 25,smtp` or `opportunistic_services` in
+the config file; either replaces the default. `--no-opportunistic`, or
+`opportunistic_services = []`, treats every service strictly.
+
 ### Configuration
 
 Defaults can be set in `/etc/pqc-utils/config.toml` and
