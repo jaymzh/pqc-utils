@@ -334,3 +334,23 @@ def test_strict_certs_pq_leaf_classical_ca():
 def test_strict_certs_full_pq_chain():
     ok, res = run_tls(_hardened_kex(pq=PQ_LEAF), strict_certs=True)
     assert res.verdict == "PQ-hardened"
+
+
+def test_port_state_open_and_closed():
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    assert scan.port_state("127.0.0.1", port, 2) == "open"
+    srv.close()
+    assert scan.port_state("127.0.0.1", port, 2) == "closed"
+
+
+def test_unreachable_result():
+    r = scan.unreachable_result(25, "filtered")
+    assert (r.port, r.service, r.verdict) == (25, "smtp", "FILTERED")
+    assert any("port 25" in n for n in r.notes)
+    r = scan.unreachable_result(443, "closed")
+    assert r.verdict == "CLOSED" and r.notes == ["connection refused"]
+    scan.check_cnsa2(r)
+    assert r.cnsa2 is None

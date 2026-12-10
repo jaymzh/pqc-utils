@@ -21,6 +21,13 @@
 # up as a failed login in the server's logs.
 # ssh_auth_probe = true
 
+# Services where weak crypto and fallbacks are expected, such as MX-to-MX SMTP
+# on port 25, where the alternative is usually plaintext. Ports or service
+# names, as shown in the Service column ("smtp" is port 25, not 587). They're
+# still checked, but "weak crypto allowed" is marked as expected, not flagged.
+# Setting this replaces the default; use [] to treat every service strictly.
+# opportunistic_services = [25]
+
 # ports = "22,443,993"
 # timeout = 8.0
 # jobs = 8

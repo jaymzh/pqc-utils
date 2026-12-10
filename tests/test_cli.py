@@ -48,3 +48,17 @@ def test_cli_overrides_config():
 def test_no_abbreviations():
     with pytest.raises(SystemExit):
         parse(["host", "example.com", "--strict"])
+
+
+def test_opportunistic_default_includes_25():
+    a = parse(["host", "example.com"])
+    assert 25 in scan.parse_service_list(a.opportunistic_services)
+
+
+def test_opportunistic_override_and_disable():
+    a = parse(["host", "example.com", "--opportunistic", "5269"])
+    assert scan.parse_service_list(a.opportunistic_services) == {5269}
+    a = parse(["host", "example.com", "--no-opportunistic"])
+    assert scan.parse_service_list(a.opportunistic_services) == set()
+    a = parse(["host", "example.com"], config={"opportunistic_services": []})
+    assert scan.parse_service_list(a.opportunistic_services) == set()
