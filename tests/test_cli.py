@@ -78,11 +78,13 @@ def test_pq_exempt_marks_only_not_ready():
 def test_pq_exempt_rendering():
     r = scan.Result(service="wget", verdict="NOT PQ-ready", pq_exempt=True)
     assert scan.verdict_label(r) == "NOT PQ-ready (allowed)"
-    assert scan.verdict_style(r) == "yellow"
-    r.weak = True  # weak crypto that counts keeps it red
-    assert scan.verdict_style(r) != "yellow"
+    assert scan.verdict_style(r) == "bold yellow"
+    assert scan.overall_style(r) == "bold yellow"
+    r.weak = True  # weak crypto that counts: the verdict stays yellow...
+    assert scan.verdict_style(r) == "bold yellow"
+    assert scan.overall_style(r) != "bold yellow"  # ...but the result is red
     r.opportunistic = True  # ...unless the weak crypto is expected too
-    assert scan.verdict_style(r) == "yellow"
+    assert scan.overall_style(r) == "bold yellow"
 
 
 def test_pq_exempt_cli_and_config():
@@ -101,3 +103,11 @@ def test_service_list_globs():
     client = scan.Result(service="gnutls-cli", verdict="NOT PQ-ready")
     assert scan.service_matches(sub, services) and scan.service_matches(client, services)
     assert not scan.service_matches(apex, services)
+
+
+def test_plain_flag_and_config():
+    assert parse(["domain", "example.com"]).plain is False
+    assert parse(["domain", "example.com", "--plain"]).plain is True
+    assert parse(["rules"], config={"plain": True}).plain is True
+    assert parse(["host", "example.com", "--no-plain"], config={"plain": True}).plain is False
+    assert scan.Output(parse(["domain", "example.com", "--plain"])).rich is False

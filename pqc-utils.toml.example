@@ -30,6 +30,8 @@
 #   Either list can instead be a table of reasons; see the end of this section.
 
 # color = true
+#   Plain-text lines instead of tables (the default without rich):
+# plain = false
 # openssl = "/usr/bin/openssl"
 
 # A table of reasons, in place of the weak_crypto_allow_rules list above. Reasons

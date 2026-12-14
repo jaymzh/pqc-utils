@@ -1234,7 +1234,7 @@ def parse_ports(spec):
 
 COLORS = {
     "PQ-hardened": "32",
-    "PQ-ready": "33",
+    "PQ-ready": "1;33",
     "NOT PQ-ready": "31",
     "NO CRYPTO": "31",
     "NO TLS": "31",
@@ -1336,11 +1336,11 @@ def render_plain(results, verbose, color, view=HOST_VIEW):
         return f"\033[{code}m{s}\033[0m" if color else s
 
     for r in results:
-        code = "33" if verdict_style(r) == "yellow" else COLORS.get(r.verdict, "0")
+        code = "1;33" if verdict_style(r) == "bold yellow" else COLORS.get(r.verdict, "0")
         head = c(code, verdict_label(r))
         if r.weak:
             head += ", " + (
-                c("33", "weak crypto allowed (opportunistic)")
+                c("1;33", "weak crypto allowed (opportunistic)")
                 if r.opportunistic
                 else c("1;31", "weak crypto allowed!")
             )
@@ -1394,10 +1394,17 @@ def allowed_text(w):
 
 
 def verdict_style(r):
-    """Exempt NOT PQ-ready services are yellow, unless weak crypto counts."""
-    if r.pq_exempt and (not r.weak or r.opportunistic):
-        return "yellow"
+    """Exempt NOT PQ-ready verdicts are yellow; weak crypto is styled separately."""
+    if r.pq_exempt:
+        return "bold yellow"
     return RICH_STYLES.get(r.verdict, "")
+
+
+def overall_style(r):
+    """The result as a whole: red if weak crypto counts, even when exempt."""
+    if r.pq_exempt and r.weak and not r.opportunistic:
+        return RICH_STYLES["NOT PQ-ready"]
+    return verdict_style(r)
 
 
 def verdict_label(r):
@@ -1407,7 +1414,7 @@ def verdict_label(r):
 def verdict_text(r):
     t = Text(verdict_label(r), style=verdict_style(r))
     if r.weak and r.opportunistic:
-        t.append(", weak crypto allowed (opportunistic)", style="yellow")
+        t.append(", weak crypto allowed (opportunistic)", style="bold yellow")
     elif r.weak:
         t.append(", weak crypto allowed!", style="bold red")
     return t
@@ -1500,7 +1507,7 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
                 Group(*parts),
                 title=head,
                 title_align="left",
-                border_style=verdict_style(r).replace("bold ", "") or "white",
+                border_style=overall_style(r).replace("bold ", "") or "white",
             )
         )
 
@@ -1510,7 +1517,7 @@ class Output:
 
     def __init__(self, args):
         self.args = args
-        self.rich = HAVE_RICH and not args.json
+        self.rich = HAVE_RICH and not args.json and not args.plain
         if self.rich:
             self.out = Console(no_color=not args.color, highlight=False)
             self.err = Console(stderr=True, no_color=not args.color, highlight=False)
@@ -1566,6 +1573,7 @@ CONFIG_KEYS = {
     "jobs": int,
     "ssh_auth_probe": bool,
     "color": bool,
+    "plain": bool,
     "openssl": str,
     "include_plaintext_ports": bool,
     "user_config": bool,
@@ -1584,6 +1592,7 @@ CONFIG_KEYS = {
 # applies to every mode that uses it.
 SHARED_CONFIG_KEYS = {
     "color",
+    "plain",
     "openssl",
     "pq_exempt_services",
     "weak_crypto_allow_rules",
@@ -1774,7 +1783,7 @@ def cmd_rules(args):
             )
         )
         return
-    if HAVE_RICH:
+    if HAVE_RICH and not args.plain:
         con = Console(no_color=not args.color, highlight=False)
         t = Table(title="weak-crypto rules", box=box.ROUNDED, title_justify="left")
         t.add_column("Rule", style="cyan", no_wrap=True)
@@ -1847,6 +1856,12 @@ def build_parser(config=None):
         common.add_argument("-v", "--verbose", action="store_true")
         common.add_argument("--json", action="store_true", help="JSON output")
         common.add_argument("--color", action=argparse.BooleanOptionalAction, default=True)
+        common.add_argument(
+            "--plain",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help="plain-text lines instead of tables (the default without rich)",
+        )
         common.add_argument("--openssl", default="openssl", help="path to openssl binary")
         common.add_argument(
             "--pq-exempt",

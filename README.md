@@ -305,7 +305,8 @@ rsa_min_bits = 2048
 * OpenSSL 3.5 or newer, for ML-KEM and ML-DSA (on `$PATH`, or `--openssl`)
 * The OpenSSH client (`ssh`, `ssh-keyscan`), for SSH checks
 * [`dnspython`](https://www.dnspython.org/), and optionally
-  [`rich`](https://github.com/Textualize/rich) for table output
+  [`rich`](https://github.com/Textualize/rich) for table output (without it, or
+  with `--plain`, results print as plain-text lines)
 
 ## Development
 
