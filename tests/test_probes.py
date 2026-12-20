@@ -1,5 +1,6 @@
 """Verdict logic for TLS and SSH, run against fakes instead of the network."""
 
+import io
 import socket
 import struct
 import threading
@@ -14,12 +15,23 @@ ALL_GROUPS = set(scan.PQ_TLS_GROUPS + scan.CLASSICAL_TLS_GROUPS)
 class FakeProber:
     """Answers handshake() like a server with the given configuration."""
 
-    def __init__(self, versions, groups=(), suites=(), tls12=()):
-        self.versions, self.groups = set(versions), set(groups)
+    def __init__(
+        self, versions, groups=(), suites=(), tls12=(), tls12_groups=None, prefer="server"
+    ):
+        # Lists are in the server's order; with prefer="client" it takes the
+        # client's first choice instead.
+        self.versions, self.groups = set(versions), list(groups)
         self.suites, self.tls12 = list(suites) or ["TLS_AES_128_GCM_SHA256"], list(tls12)
+        self.tls12_groups, self.prefer = tls12_groups, prefer
+        self.cert_curve = None  # an ECDSA certificate's curve, which TLS 1.2 clients must offer
         self.handshakes = 0
         self.last_output = ""
         self.certs = {}  # "pq"/"classical" -> s_client chain output
+
+    def choose(self, offered, supported):
+        if self.prefer == "server":
+            return next((x for x in supported if x in offered), None)
+        return next((x for x in offered if x in supported), None)
 
     def handshake(self, *args):
         self.handshakes += 1
@@ -34,20 +46,31 @@ class FakeProber:
             if "TLSv1.3" not in self.versions:
                 return None
             if "-groups" in a:
-                offered = a[a.index("-groups") + 1].split(":")
-                if not self.groups & set(offered):
+                offered = [g.lstrip("*") for g in a[a.index("-groups") + 1].split(":")]
+                g = self.choose(offered, self.groups)
+                if not g:
                     return None
+                self.last_output += f"Negotiated TLS1.3 group: {g}\n"
             if "-ciphersuites" in a:
-                s = a[a.index("-ciphersuites") + 1]
-                return ("TLSv1.3", s) if s in self.suites else None
+                s = self.choose(a[a.index("-ciphersuites") + 1].split(":"), self.suites)
+                return ("TLSv1.3", s) if s else None
             return ("TLSv1.3", self.suites[0])
         if "-tls1_2" in a:
             if "TLSv1.2" not in self.versions:
                 return None
             spec = a[a.index("-cipher") + 1]
-            excluded = {p[1:] for p in spec.split(":") if p.startswith("!")}
-            left = [c for c in self.tls12 if c not in excluded]
-            return ("TLSv1.2", left[0]) if left else None
+            if "-groups" in a and self.tls12_groups is not None:
+                offered = a[a.index("-groups") + 1].split(":")
+                g = self.choose(offered, self.tls12_groups)
+                if not g or (self.cert_curve and self.cert_curve not in offered):
+                    return None
+                self.last_output += f"Peer Temp Key: ECDH, {g}, 256 bits\n"
+            if spec.startswith("ALL"):
+                excluded = {p[1:] for p in spec.split(":") if p.startswith("!")}
+                left = [c for c in self.tls12 if c not in excluded]
+                return ("TLSv1.2", left[0]) if left else None
+            c = self.choose(spec.split(":"), self.tls12)
+            return ("TLSv1.2", c) if c else None
         if "-tls1_1" in a:
             return ("TLSv1.1", "x") if "TLSv1.1" in self.versions else None
         if "-tls1" in a:
@@ -385,3 +408,152 @@ def test_ssh_mldsa87_p384_hardened(ssh_server, user_auth):
     res = scan.Result(port=port, service="ssh")
     scan.probe_ssh(res, host, port, 5)
     assert res.verdict == "PQ-hardened" and not res.weak
+
+
+def _order(res, item):
+    return {w["item"]: (w["order"], w["preferred_over"]) for w in res.weak_reasons}[item]
+
+
+def test_tls_server_avoids_weak_groups():
+    p = FakeProber(["TLSv1.3"], groups=["X25519MLKEM768", "secp384r1", "x25519", "secp256r1"])
+    ok, res = run_tls(p)
+    assert res.details["server_choice"]["TLS 1.3 groups"] == "avoids"
+    assert _order(res, "x25519") == ("last-resort", None)
+    assert scan.weak_label(res) == ("weak crypto allowed (last resort)", "bold yellow")
+
+
+def test_tls_server_prefers_weak_groups():
+    p = FakeProber(["TLSv1.3"], groups=["x25519", "X25519MLKEM768"])
+    ok, res = run_tls(p)
+    assert res.details["server_choice"]["TLS 1.3 groups"] == "prefers"
+    assert _order(res, "x25519") == ("preferred", "X25519MLKEM768")
+    assert scan.weak_label(res) == ("weak crypto preferred!", "bold red")
+
+
+def test_tls_server_follows_client_order():
+    p = FakeProber(["TLSv1.3"], groups=["X25519MLKEM768", "x25519"], prefer="client")
+    ok, res = run_tls(p)
+    assert res.details["server_choice"]["TLS 1.3 groups"] == "client"
+    assert _order(res, "x25519") == (None, None)
+    assert scan.weak_label(res) == ("weak crypto allowed!", "bold red")
+
+
+def test_tls_server_only_weak_groups():
+    ok, res = run_tls(FakeProber(["TLSv1.3"], groups=["x25519"]))
+    assert _order(res, "x25519") == ("only", None)
+
+
+def test_tls12_ciphers_and_versions_ranked():
+    p = FakeProber(
+        ["TLSv1.3", "TLSv1.2", "TLSv1.0"],
+        groups=["X25519MLKEM768"],
+        tls12=["ECDHE-RSA-AES128-GCM-SHA256", "AES128-SHA256"],
+        tls12_groups=["secp384r1", "x25519"],
+    )
+    ok, res = run_tls(p)
+    assert _order(res, "AES128-SHA256") == ("last-resort", None)
+    assert _order(res, "TLSv1.0") == ("last-resort", None)
+    assert _order(res, "TLS 1.2 ECDHE") == ("last-resort", None)
+    assert res.details["server_choice"] == {"TLS 1.2 ciphers": "avoids", "TLS 1.2 groups": "avoids"}
+
+
+def test_tls12_weak_cipher_preferred():
+    p = FakeProber(
+        ["TLSv1.2"],
+        tls12=["AES128-SHA256", "ECDHE-RSA-AES128-GCM-SHA256"],
+        tls12_groups=["x25519", "secp384r1"],
+    )
+    ok, res = run_tls(p)
+    assert _order(res, "AES128-SHA256") == ("preferred", "ECDHE-RSA-AES128-GCM-SHA256")
+    assert _order(res, "TLS 1.2 ECDHE") == ("preferred", "secp384r1")
+
+
+class TieredServer:
+    """Picks by tiers like OpenSSL's "a/b:c" groups: earlier tier wins,
+    the client's order decides within one."""
+
+    def __init__(self, tiers):
+        self.tiers, self.handshakes, self.last_output = tiers, 0, ""
+
+    def handshake(self, *args):
+        self.handshakes += 1
+        offered = [g.lstrip("*") for g in args[-1].split(":")]
+        for tier in self.tiers:
+            for g in offered:
+                if g in tier:
+                    self.last_output = f"Negotiated TLS1.3 group: {g}\n"
+                    return ("TLSv1.3", "x")
+        return None
+
+
+def tiers_of(server, items):
+    return scan.server_tiers(
+        server,
+        ["-tls1_3"],
+        "-groups",
+        items,
+        lambda r: r and scan.negotiated_group(server.last_output, items),
+        fmt=scan.key_share_first4,
+    )
+
+
+def test_server_tiers_ipom_style():
+    s = TieredServer([["X25519MLKEM768"], ["secp384r1"], ["x25519", "secp256r1"]])
+    tiers = tiers_of(s, ["X25519MLKEM768", "x25519", "secp256r1", "secp384r1"])
+    assert tiers == [["X25519MLKEM768"], ["secp384r1"], ["x25519", "secp256r1"]]
+    assert scan.fmt_tiers(tiers, scan.group_name) == (
+        "X25519MLKEM768 > secp384r1 (P-384) > [x25519 | secp256r1 (P-256)]"
+    )
+
+
+def test_server_tiers_client_order_and_ranking():
+    items = ["X25519MLKEM768", "x25519", "secp384r1"]
+    tiers = tiers_of(TieredServer([items]), items)
+    assert tiers == [items]
+    assert scan.fmt_tiers(tiers) == "[X25519MLKEM768 | x25519 | secp384r1] (client's choice)"
+    res = scan.Result()
+    res.add_weak("x25519", "weak", "ecc-256")
+    assert scan.rank_by_tiers(res, 0, tiers) == "client"
+    assert res.weak_reasons[0]["order"] is None
+
+
+def test_rank_by_tiers_weak_in_middle():
+    res = scan.Result()
+    res.add_weak("x25519", "weak", "ecc-256")
+    tiers = [["X25519MLKEM768"], ["x25519"], ["secp384r1"]]
+    assert scan.rank_by_tiers(res, 0, tiers) == "prefers"
+    assert res.weak_reasons[0]["preferred_over"] == "secp384r1"
+
+
+def test_tiers_survive_rich_rendering():
+    res = scan.Result(port=443, service="https", protocol="tls", verdict="PQ-ready")
+    res.details = {
+        "versions": ["TLSv1.3"],
+        "tls13_group_order": [["X25519MLKEM768"], ["x25519", "secp256r1"]],
+    }
+    console = scan.Console(width=150, record=True, file=io.StringIO())
+    scan.render_rich(console, "t", [res], verbose=True)
+    assert "X25519MLKEM768 > [x25519 | secp256r1 (P-256)]" in console.export_text()
+
+
+def test_negotiated_group_ffdhe():
+    out = "Peer Temp Key: DH, 2048 bits\n"
+    assert scan.negotiated_group(out, ["x25519", "ffdhe2048"]) == "ffdhe2048"
+    assert scan.negotiated_group(out, ["x25519", "ffdhe3072"]) is None
+
+
+@pytest.mark.parametrize("prefer,weak", [("client", True), ("server", False)])
+def test_tls12_groups_with_p384_certificate(prefer, weak):
+    p = FakeProber(
+        ["TLSv1.2"],
+        tls12=["ECDHE-ECDSA-AES256-GCM-SHA384"],
+        tls12_groups=["secp384r1", "x25519", "secp256r1"],
+        prefer=prefer,
+    )
+    p.cert_curve = "secp384r1"
+    ok, res = run_tls(p)
+    # A server that prefers P-384 never uses the others: every client it can
+    # serve offers P-384.
+    assert ("TLS 1.2 ECDHE" in res.weak_items()) is weak
+    assert res.details["server_choice"].get("TLS 1.2 groups") == ("client" if weak else None)
+    assert "secp384r1" in res.details["tls12_groups"]

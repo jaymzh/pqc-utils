@@ -390,29 +390,46 @@ def analyze_tls_client(res, hello, suite_names, strict_certs):
     ]
     d["pq_sigalgs"] = [a for a in sigalgs if scan.is_pq_sig(a)]
     d["classical_sigalgs"] = [a for a in sigalgs if not scan.is_pq_sig(a)]
+    # A group sent with a key share wins over one without, which would cost an
+    # extra round trip, so those come first in effect.
+    d["group_order"] = [g for g in groups if g in shares] + [g for g in groups if g not in shares]
+    d["sigalg_order"] = sigalgs
 
-    # weak crypto
+    # weak crypto. Each list is in the client's order of preference, so each
+    # is ranked to tell weak items preferred over better ones from last resorts.
+    # Servers often pick by their own preference instead, but many follow the
+    # client's.
+    start = len(res.weak_reasons)
     for v in versions:
         w = scan.tls_version_weakness(v)
         if w:
             res.add_weak(v, w)
+    res.rank_weak(start, versions)
     if "TLSv1.3" not in versions:
         res.notes.append("no TLS 1.3; the lowest version offered isn't visible")
+    start = len(res.weak_reasons)
     for s in d["tls13_suites"]:
         w = scan.tls13_weakness(s)
         if w:
             res.add_weak(s, *w)
+    res.rank_weak(start, d["tls13_suites"])
+    start = len(res.weak_reasons)
     for c in d["tls12_ciphers"]:
         for why, rule in scan.tls12_weakness(c) if not c.startswith("0x") else []:
             res.add_weak(c, why, rule)
+    res.rank_weak(start, d["tls12_ciphers"])
+    start = len(res.weak_reasons)
     for g in groups:
         w = scan.tls_group_weakness(g)
         if w:
             res.add_weak(scan.group_name(g), w[0], w[1], g)
+    res.rank_weak(start, [scan.group_name(g) for g in d["group_order"]])
+    start = len(res.weak_reasons)
     for a in sigalgs:
         w = sigalg_weakness(a)
         if w:
             res.add_weak(a, f"accepted for server signatures: {w[0]}", w[1])
+    res.rank_weak(start, sigalgs)
 
     # verdict
     pq_shares = [g for g in shares if is_pq_group(g)]
@@ -500,26 +517,39 @@ def analyze_ssh_client(res, cfg, strict_certs):
     d["ciphers"] = _alglist(cfg, "ciphers")
     d["macs"] = _alglist(cfg, "macs")
 
+    # The client's order decides what's negotiated with a server that supports
+    # several, so each list is ranked to tell weak items preferred over better
+    # ones from last resorts. CA signature algorithms are only accepted, not
+    # negotiated, so they have no order.
+    start = len(res.weak_reasons)
     for a in kex:
         for why, rule in scan.ssh_kex_weak(a):
             res.add_weak(a, f"kex: {why}", rule)
-    for label, algs in (
-        ("host key", hostkey),
-        ("own key", pubkey),
-        ("CA signature", d["ca_sig_algs"]),
+    res.rank_weak(start, kex)
+    for label, algs, ordered in (
+        ("host key", hostkey, True),
+        ("own key", pubkey, True),
+        ("CA signature", d["ca_sig_algs"], False),
     ):
+        start = len(res.weak_reasons)
         for a in algs:
             w = scan.ssh_sig_weak(a)
             if w:
                 res.add_weak(a, f"{label}: {w[0]}", w[1])
+        if ordered:
+            res.rank_weak(start, algs)
+    start = len(res.weak_reasons)
     for a in d["ciphers"]:
         w = scan.ssh_cipher_weak(a)
         if w:
             res.add_weak(a, f"cipher: {w[0]}", w[1])
+    res.rank_weak(start, d["ciphers"])
+    start = len(res.weak_reasons)
     for a in d["macs"]:
         w = scan.ssh_mac_weak(a)
         if w:
             res.add_weak(a, f"MAC: {w[0]}", w[1])
+    res.rank_weak(start, d["macs"])
 
     if not d["pq_kex"]:
         res.verdict = "NOT PQ-ready"
@@ -554,16 +584,18 @@ def analyze_ssh_client(res, cfg, strict_certs):
 
 def _tls_client_rows(r):
     d = r.details
+
+    def ordered(key, label=str):
+        return " > ".join(label(i) for i in d.get(key) or []) or "(none)"
+
     return [
         ("library", d.get("library")),
         ("versions", d.get("versions")),
-        ("PQ groups", d.get("pq_groups")),
-        ("classical groups", [scan.group_name(g) for g in d.get("classical_groups", [])]),
-        ("key shares", d.get("key_shares")),
-        ("TLS 1.3 suites", d.get("tls13_suites")),
-        ("TLS 1.2 ciphers", d.get("tls12_ciphers")),
-        ("PQ sigalgs", d.get("pq_sigalgs")),
-        ("classical sigalgs", d.get("classical_sigalgs")),
+        ("groups", ordered("group_order", scan.group_name)),
+        ("key shares", [scan.group_name(g) for g in d.get("key_shares", [])]),
+        ("TLS 1.3 suites", ordered("tls13_suites")),
+        ("TLS 1.2 ciphers", ordered("tls12_ciphers")),
+        ("sigalgs", ordered("sigalg_order")),
     ]
 
 
