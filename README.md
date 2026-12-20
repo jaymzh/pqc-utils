@@ -57,7 +57,17 @@ And a `domain` scan, with detail:
 * **NOT PQ-ready:** no PQ, or none that would be used in practice.
 
 Any verdict can carry **weak crypto allowed!** when something weak (see below)
-is accepted, offered or published.
+is accepted, offered or published. Where the order of preference is known, it's
+more specific:
+
+* **weak crypto preferred!** (red): something weak is chosen over something
+  better, so a peer that supports both may get the weak one.
+* **weak crypto allowed (last resort)** (yellow): everything weak is only used
+  when nothing better is available.
+
+Order is known for clients' lists, for TLS versions, and for TLS servers that
+choose for themselves (see [Server preference](#server-preference)). It isn't
+for SSH servers, whose clients decide, or for certificates.
 
 Some results get a different status instead:
 
@@ -120,12 +130,31 @@ being PQ-hardened, but a weak one does. With `--strict-tls-certs`, PQ-hardened
 also requires a PQ certificate with PQ keys and signatures all the way up the
 chain, and no classical certificate offered alongside it.
 
+### Server preference
+
+For TLS 1.3 groups and suites and TLS 1.2 ECDHE groups, the scanner works out
+the server's order of preference by offering what's left in order and then
+reversed, removing each pick in turn. With `-v` these lists are shown in that
+order: `a > b` means the server picks `a` over `b`, and `[a | b]` that it takes
+whichever the client lists first, as with OpenSSL's `a/b:c` group tiers. TLS
+1.3 groups are offered with key shares (up to four, OpenSSL's limit), so the
+server isn't steered by which group saves a round trip.
+
+Each weak item is ranked by that order: **preferred** if the server picks it
+over something better, a **last resort** if everything better wins over it,
+and unranked if the client decides between it and something better. TLS 1.2
+ciphers, of which there can be dozens, are tested more cheaply: offered weak
+ones first, then better ones first.
+
+`-v` sums this up for each list as `server choice`: **avoids weak**,
+**prefers weak**, **client's choice** or **nothing better**.
+
 ### Limitations
 
 * TCP only (no QUIC or DTLS).
 * Only weak ciphers the local OpenSSL can still offer are detected. Modern
   builds leave out RC4, 3DES and export ciphers; `-v` says which are missing.
-* A TLS service takes about 15–30 handshakes, which rate limiters may notice.
+* A TLS service takes about 30–90 handshakes, which rate limiters may notice.
 * Reading the user-key algorithms sshd accepts shows up as a failed login in
   the server's logs. `--no-ssh-auth-probe` skips it.
 
@@ -144,6 +173,13 @@ For clients, order matters. A PQ group sent without a key share usually loses
 to a classical one, and an SSH client that lists a classical key exchange first
 negotiates it with any server that supports both. Either makes a client NOT
 PQ-ready.
+
+Order also decides whether weak crypto counts as preferred or as a last resort
+(see [Verdicts](#verdicts)). With `-v`, each TLS client's groups, ciphers and
+signature algorithms are shown in order, as `a > b`. TLS groups sent with a key
+share count as ahead of those without. SSH CA signature algorithms are only
+accepted, not negotiated, so weak ones there are always just **weak crypto
+allowed!**
 
 By default only the system-wide configuration is checked: clients run with a
 scratch `$HOME`, without `$OPENSSL_CONF` and similar overrides, and `ssh` reads
@@ -200,8 +236,14 @@ service, client or zone. Each object includes:
 
 * `verdict`, and `weak`, which is true when weak crypto counts against it
 * `weak_reasons`: each weak item, its rule, and whether config allowed it, and
-  why
+  why. Where order is known, `order` is `preferred` (with the better item it
+  wins over in `preferred_over`), `last-resort`, or `only` when nothing better
+  is accepted; otherwise it's null
 * `pq_exempt` and `opportunistic`, with the entry that matched and its reason
+* for TLS services, `details.server_choice`: for each list, `avoids`,
+  `prefers`, `client` or `only` (nothing better accepted); and the server's
+  preference as tiers in `tls13_group_order`, `tls13_suite_order` and
+  `tls12_group_order`, e.g. `[["X25519MLKEM768"], ["x25519", "secp256r1"]]`
 * `details`, `notes`, `error` and `cnsa2`
 
 Exceptions never change `verdict`: an exempt zone is still `NOT PQ-ready`, with

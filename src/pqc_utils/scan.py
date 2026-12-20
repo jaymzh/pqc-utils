@@ -469,7 +469,16 @@ class Result:
         """Record a weak item. Returns True if it counts (isn't allowed by config)."""
         allowed, reason = POLICY.allowed_by(rule, alg or item) or (None, None)
         self.weak_reasons.append(
-            {"item": item, "why": why, "rule": rule, "allowed": allowed, "allowed_reason": reason}
+            {
+                "item": item,
+                "why": why,
+                "rule": rule,
+                "allowed": allowed,
+                "allowed_reason": reason,
+                # set by rank_weak for items from an ordered preference list
+                "order": None,
+                "preferred_over": None,
+            }
         )
         if not allowed:
             self.weak = True
@@ -478,6 +487,38 @@ class Result:
     def weak_items(self):
         """Weak items that count, i.e. not allowed by config."""
         return list(dict.fromkeys(w["item"] for w in self.weak_reasons if not w["allowed"]))
+
+    def rank_weak(self, start, items):
+        """Mark where the weak items recorded since weak_reasons[start] sit in
+        `items`, an ordered preference list (as display names).
+
+        A weak item listed ahead of something that isn't weak (or is allowed)
+        is "preferred": a peer that supports both gets the weak one. One listed
+        only after better items is a "last-resort" that only a peer with
+        nothing better would use. With nothing better in the list at all, it's
+        the "only" choice. Weak items from unordered sources keep order None.
+        """
+        batch = self.weak_reasons[start:]
+        bad = {w["item"] for w in batch if not w["allowed"]}
+        for w in batch:
+            if w["item"] not in items:
+                continue
+            pos = items.index(w["item"])
+            later = [i for i in items[pos + 1 :] if i not in bad]
+            earlier = [i for i in items[:pos] if i not in bad]
+            if later:
+                w["order"], w["preferred_over"] = "preferred", later[0]
+            else:
+                w["order"] = "last-resort" if earlier else "only"
+
+    def weak_last_resort(self):
+        """True if every weak item that counts is a last resort in an ordered list."""
+        counting = [w for w in self.weak_reasons if not w["allowed"]]
+        return bool(counting) and all(w.get("order") == "last-resort" for w in counting)
+
+    def weak_preferred(self):
+        """True if a weak item that counts is listed ahead of a better one."""
+        return any(w.get("order") == "preferred" for w in self.weak_reasons if not w["allowed"])
 
 
 # --------------------------------------------------------------------------
@@ -521,6 +562,167 @@ class TLSProber:
         if not m or m.group(2) == "(NONE)":
             return None
         return m.group(1), m.group(2)
+
+
+# How s_client names some groups in "Peer Temp Key", where it differs from ours.
+GROUP_OUTPUT_ALIASES = {"prime256v1": "secp256r1"}
+
+
+def negotiated_group(output, offered):
+    """The group (from `offered`) a handshake's s_client output says was used."""
+    m = re.search(r"^Negotiated TLS1\.3 group: (\S+)", output, re.M) or re.search(
+        r"^(?:Peer|Server) Temp Key: (?:ECDH, )?([^,\s]+)", output, re.M
+    )
+    if not m:
+        return None
+    name = GROUP_OUTPUT_ALIASES.get(m.group(1), m.group(1)).lower()
+    if name == "dh":  # "Peer Temp Key: DH, 2048 bits"
+        bits = re.search(r"Temp Key: DH, (\d+) bits", output)
+        name = f"ffdhe{bits.group(1)}" if bits else None
+    return next((g for g in offered if g.lower() == name), None)
+
+
+# How a server treats the weak items in a list, as the detail rows show it.
+SERVER_CHOICE_TEXT = {
+    "avoids": "avoids weak",
+    "prefers": "prefers weak",
+    "client": "client's choice",
+    "only": "nothing better",
+}
+
+
+def rank_by_server(res, start, prober, base, flag, items, pick, label=str, fmt=None, tail=""):
+    """Rank the weak items recorded since weak_reasons[start] by how the
+    server chooses among `items`, the ones it accepts (raw names, as the
+    command line takes them). `label(item)` gives an item's weak_reasons name.
+
+    Offers the weak items first: a server that still picks a better one avoids
+    weak crypto, so the weak items are last resorts. Otherwise offers the
+    better ones first: a server that still picks a weak one prefers it. One
+    that picks whatever comes first follows the client's order, which leaves
+    the weak items unranked. Returns what was found (a SERVER_CHOICE_TEXT key),
+    or None if there's nothing to compare or it can't be told.
+    """
+    batch = res.weak_reasons[start:]
+    counting = {w["item"] for w in batch if not w["allowed"]}
+    bad = [i for i in items if label(i) in counting]
+    good = [i for i in items if label(i) not in counting]
+    if not bad:
+        return None
+
+    def mark(item_labels, order, over=None):
+        for w in batch:
+            if w["item"] in item_labels:
+                w["order"], w["preferred_over"] = order, over
+
+    if not good:
+        mark({label(i) for i in bad}, "only")
+        return "only"
+    fmt = fmt or (lambda i, n: i)
+
+    def offer(order):
+        r = prober.handshake(*base, flag, ":".join(fmt(i, n) for n, i in enumerate(order)) + tail)
+        return pick(r)
+
+    p = offer(bad + good)
+    if p in good:
+        mark({label(i) for i in bad}, "last-resort")
+        return "avoids"
+    if p not in bad:
+        return None
+    p2 = offer(good + bad)
+    if p2 in bad:
+        mark({label(p), label(p2)}, "preferred", label(good[0]))
+        return "prefers"
+    return "client" if p2 in good else None
+
+
+def server_tiers(prober, base, flag, items, pick, fmt=None, tail=""):
+    """The server's preference among `items` (all ones it accepts), as tiers:
+    [[a], [b, c]] means it picks a over anything, then b or c, whichever the
+    client lists first. None if a handshake can't be read.
+
+    Each step offers what's left in order and reversed: the same pick both
+    times is the server's next choice. Different picks mean a tier, whose
+    members are the items the server picks when the client lists them first.
+    """
+    fmt = fmt or (lambda i, n: i)
+
+    def offer(order):
+        r = prober.handshake(*base, flag, ":".join(fmt(i, n) for n, i in enumerate(order)) + tail)
+        return pick(r)
+
+    tiers, rest = [], list(items)
+    while len(rest) > 1:
+        a, b = offer(rest), offer(rest[::-1])
+        if a not in rest or b not in rest:
+            return None
+        if a == b:
+            tier = [a]
+        else:
+            tier = [x for x in rest if x in (a, b) or offer([x] + [y for y in rest if y != x]) == x]
+        tiers.append(tier)
+        rest = [x for x in rest if x not in tier]
+    if rest:
+        tiers.append(rest)
+    return tiers
+
+
+def rank_by_tiers(res, start, tiers, label=str):
+    """Rank the weak items recorded since weak_reasons[start] by the server's
+    preference tiers (see server_tiers). A weak item is preferred if the
+    server picks it over something better, a last resort if everything better
+    wins over it, and unranked if a better item shares its tier, where the
+    client decides. Returns the list's SERVER_CHOICE_TEXT key, or None.
+    """
+    batch = res.weak_reasons[start:]
+    counting = {w["item"] for w in batch if not w["allowed"]}
+    if not tiers:
+        return None
+    flat = list(dict.fromkeys(label(i) for t in tiers for i in t))
+    if not any(i in counting for i in flat):
+        return None
+    tier_of = {}
+    for n, t in enumerate(tiers):
+        for i in t:
+            tier_of.setdefault(label(i), n)
+    better = [i for i in flat if i not in counting]
+    found = set()
+    for w in batch:
+        n = tier_of.get(w["item"])
+        if n is None:
+            continue
+        later = [i for i in better if tier_of[i] > n]
+        if later:
+            w["order"], w["preferred_over"] = "preferred", later[0]
+        elif any(tier_of[i] == n for i in better):
+            w["order"] = None
+        else:
+            w["order"] = "last-resort" if better else "only"
+        if w["item"] in counting:
+            found.add(w["order"])
+    if "preferred" in found:
+        return "prefers"
+    if None in found:
+        return "client"
+    return "only" if found == {"only"} else "avoids"
+
+
+def fmt_tiers(tiers, label=str):
+    """'a > [b | c]': a is preferred, then b or c as the client lists them."""
+    if not tiers:
+        return None
+    names = [" | ".join(label(i) for i in t) for t in tiers]
+    text = " > ".join(f"[{n}]" if len(t) > 1 else n for n, t in zip(names, tiers, strict=True))
+    if len(tiers) == 1 and len(tiers[0]) > 1:
+        text += " (client's choice)"
+    return text
+
+
+def key_share_first4(g, n):
+    """Spell a group with a key share for the first four, OpenSSL's limit, so
+    the server picks by preference rather than to save a round trip."""
+    return ("*" if n < 4 else "") + g
 
 
 def probe_certs(res, prober, local_sigalgs, tls13):
@@ -578,6 +780,7 @@ def cert_fallbacks(d, strict_certs):
 def probe_tls(res, prober, local_groups, local_sigalgs=None, strict_certs=False):
     d = res.details
     versions = []
+    choices = {}  # list -> how the server chooses among weak and better items
 
     # TLS 1.3
     if prober.handshake("-tls1_3"):
@@ -592,10 +795,24 @@ def probe_tls(res, prober, local_groups, local_sigalgs=None, strict_certs=False)
             ]
         else:
             d["classical_groups_tls13"] = []
+        start = len(res.weak_reasons)
         for g in d["classical_groups_tls13"]:
             w = tls_group_weakness(g)
             if w:
                 res.add_weak(group_name(g), w[0], w[1], g)
+        groups = d["pq_groups"] + d["classical_groups_tls13"]
+        d["tls13_group_order"] = server_tiers(
+            prober,
+            ["-tls1_3"],
+            "-groups",
+            groups,
+            lambda r: r and negotiated_group(prober.last_output, groups),
+            fmt=key_share_first4,
+        )
+        choices["TLS 1.3 groups"] = rank_by_tiers(
+            res, start, d["tls13_group_order"], label=group_name
+        )
+        start = len(res.weak_reasons)
         d["tls13_suites"] = [
             s for s in TLS13_SUITES if prober.handshake("-tls1_3", "-ciphersuites", s)
         ]
@@ -603,8 +820,13 @@ def probe_tls(res, prober, local_groups, local_sigalgs=None, strict_certs=False)
             w = tls13_weakness(s)
             if w:
                 res.add_weak(s, *w)
+        d["tls13_suite_order"] = server_tiers(
+            prober, ["-tls1_3"], "-ciphersuites", d["tls13_suites"], lambda r: r and r[1]
+        )
+        choices["TLS 1.3 suites"] = rank_by_tiers(res, start, d["tls13_suite_order"])
     else:
         d["pq_groups"], d["classical_groups_tls13"], d["tls13_suites"] = [], [], []
+        d["tls13_group_order"] = d["tls13_suite_order"] = None
 
     # TLS 1.2: list the accepted ciphers by dropping each one as it is accepted.
     if prober.handshake("-tls1_2", "-cipher", LEGACY_CIPHERS):
@@ -617,25 +839,71 @@ def probe_tls(res, prober, local_groups, local_sigalgs=None, strict_certs=False)
                 break
             accepted.append(r[1])
         d["tls12_ciphers"] = accepted
-        if any(c.startswith("ECDHE-") for c in accepted) and prober.handshake(
-            "-tls1_2", "-cipher", LEGACY_CIPHERS, "-groups", "x25519:secp256r1"
-        ):
-            res.add_weak(
-                "TLS 1.2 ECDHE", f"key exchange over x25519/P-256: {ECC256_WHY}", "ecc-256"
-            )
+        start = len(res.weak_reasons)
         for c in accepted:
             for why, rule in tls12_weakness(c):
                 res.add_weak(c, why, rule)
+        choices["TLS 1.2 ciphers"] = rank_by_server(
+            res,
+            start,
+            prober,
+            ["-tls1_2"],
+            "-cipher",
+            accepted,
+            lambda r: r and r[1],
+            tail=":@SECLEVEL=0",
+        )
+        groups12 = []
+        if any(c.startswith("ECDHE-") for c in accepted):
+            base = ["-tls1_2", "-cipher", LEGACY_CIPHERS]
+            local = [g for g in CLASSICAL_TLS_GROUPS if g in local_groups]
+
+            # In TLS 1.2 the client's groups also limit which ECDSA certificates
+            # it takes, so a group that fails alone may only be missing the
+            # certificate's curve. Try it again ahead of all the others.
+            def works12(g):
+                return any(
+                    prober.handshake(*base, "-groups", ":".join(offer))
+                    and negotiated_group(prober.last_output, offer) == g
+                    for offer in ([g], [g] + [x for x in local if x != g])
+                )
+
+            groups12 = [g for g in local if works12(g)]
+        if groups12:
+            start = len(res.weak_reasons)
+            if any(g in ("x25519", "secp256r1") for g in groups12):
+                res.add_weak(
+                    "TLS 1.2 ECDHE", f"key exchange over x25519/P-256: {ECC256_WHY}", "ecc-256"
+                )
+            d["tls12_groups"] = groups12
+            d["tls12_group_order"] = server_tiers(
+                prober,
+                base,
+                "-groups",
+                groups12,
+                lambda r: r and negotiated_group(prober.last_output, groups12),
+            )
+            choices["TLS 1.2 groups"] = rank_by_tiers(
+                res,
+                start,
+                d["tls12_group_order"],
+                label=lambda g: "TLS 1.2 ECDHE" if tls_group_weakness(g) else g,
+            )
 
     for flag, name in (("-tls1_1", "TLSv1.1"), ("-tls1", "TLSv1.0")):
         if prober.handshake(flag, "-cipher", LEGACY_CIPHERS):
             versions.append(name)
 
+    # The highest version both sides support always wins, so versions are
+    # already in the server's order.
+    start = len(res.weak_reasons)
     for v in versions:
         w = tls_version_weakness(v)
         if w:
             res.add_weak(v, w)
+    res.rank_weak(start, versions)
     d["versions"] = versions
+    d["server_choice"] = {k: v for k, v in choices.items() if v}
     if versions:
         probe_certs(res, prober, local_sigalgs, tls13="TLSv1.3" in versions)
     d["handshakes"] = prober.handshakes
@@ -1253,6 +1521,13 @@ def group_name(g):
     return f"{g} ({GROUP_ALIASES[g]})" if g in GROUP_ALIASES else g
 
 
+def fmt_server_choice(sc):
+    """'TLS 1.3 groups: avoids weak; TLS 1.2 ciphers: client's choice'."""
+    if not sc:
+        return None
+    return "; ".join(f"{k}: {SERVER_CHOICE_TEXT[v]}" for k, v in sc.items())
+
+
 def fmt_chain(chain):
     if not chain:
         return "(none)"
@@ -1291,12 +1566,31 @@ def detail_rows(r):
     elif d.get("versions"):
         rows = [
             ("versions", d.get("versions")),
-            ("PQ groups", d.get("pq_groups")),
-            ("classical 1.3 groups", [group_name(g) for g in d.get("classical_groups_tls13", [])]),
-            ("TLS 1.3 suites", d.get("tls13_suites")),
+            *(
+                [("TLS 1.3 groups", fmt_tiers(d["tls13_group_order"], group_name))]
+                if d.get("tls13_group_order")
+                else [
+                    ("PQ groups", d.get("pq_groups")),
+                    (
+                        "classical 1.3 groups",
+                        [group_name(g) for g in d.get("classical_groups_tls13", [])],
+                    ),
+                ]
+            ),
+            (
+                "TLS 1.3 suites",
+                fmt_tiers(d.get("tls13_suite_order")) or d.get("tls13_suites"),
+            ),
             ("TLS 1.2 ciphers", d.get("tls12_ciphers")),
+            (
+                "TLS 1.2 groups",
+                fmt_tiers(d.get("tls12_group_order"), group_name)
+                or [group_name(g) for g in d.get("tls12_groups", [])]
+                or None,
+            ),
             ("PQ cert", fmt_chain(d.get("pq_cert"))),
             ("classical cert", fmt_chain(d.get("classical_cert"))),
+            ("server choice", fmt_server_choice(d.get("server_choice"))),
             ("handshakes", d.get("handshakes")),
         ]
     else:
@@ -1338,12 +1632,9 @@ def render_plain(results, verbose, color, view=HOST_VIEW):
     for r in results:
         code = "1;33" if verdict_style(r) == "bold yellow" else COLORS.get(r.verdict, "0")
         head = c(code, verdict_label(r))
-        if r.weak:
-            head += ", " + (
-                c("1;33", "weak crypto allowed (opportunistic)")
-                if r.opportunistic
-                else c("1;31", "weak crypto allowed!")
-            )
+        weak = weak_label(r)
+        if weak:
+            head += ", " + c("1;33" if weak[1] == "bold yellow" else "1;31", weak[0])
         if r.cnsa2 is not None:
             ok = r.cnsa2["compliant"]
             head += "; CNSA 2.0 " + c("32" if ok else "31", "compliant" if ok else "not compliant")
@@ -1365,7 +1656,7 @@ def render_plain(results, verbose, color, view=HOST_VIEW):
                 tag = f" [{w.get('rule') or 'threshold'}]"
                 if w.get("allowed"):
                     tag += f" ({allowed_text(w)})"
-                print(f"        - {w['item']}: {w['why']}{tag}")
+                print(f"        - {w['item']}: {weak_why(w)}{tag}")
         if r.cnsa2 and r.cnsa2["gaps"]:
             print("      CNSA 2.0 gaps:")
             for g in r.cnsa2["gaps"]:
@@ -1393,6 +1684,35 @@ def allowed_text(w):
     return f"allowed by {w['allowed']}" + (f": {reason}" if reason else "")
 
 
+def weak_label(r):
+    """(text, style) for the weak-crypto part of the verdict, or None.
+
+    Weak crypto listed ahead of something better is red ("preferred"); weak
+    crypto that only ever comes after everything better is yellow, since a peer
+    would only use it if it had nothing better.
+    """
+    if not r.weak:
+        return None
+    if r.opportunistic:
+        return "weak crypto allowed (opportunistic)", "bold yellow"
+    if r.weak_preferred():
+        return "weak crypto preferred!", "bold red"
+    if r.weak_last_resort():
+        return "weak crypto allowed (last resort)", "bold yellow"
+    return "weak crypto allowed!", "bold red"
+
+
+def weak_why(w):
+    """A weak item's reason, with where it sits in its preference list."""
+    if w.get("order") == "preferred":
+        return f"{w['why']}; preferred over {w['preferred_over']}"
+    if w.get("order") == "last-resort":
+        return f"{w['why']}; last resort"
+    if w.get("order") == "only":
+        return f"{w['why']}; nothing better accepted"
+    return w["why"]
+
+
 def verdict_style(r):
     """Exempt NOT PQ-ready verdicts are yellow; weak crypto is styled separately."""
     if r.pq_exempt:
@@ -1402,7 +1722,7 @@ def verdict_style(r):
 
 def overall_style(r):
     """The result as a whole: red if weak crypto counts, even when exempt."""
-    if r.pq_exempt and r.weak and not r.opportunistic:
+    if r.pq_exempt and (weak_label(r) or ("", ""))[1] == "bold red":
         return RICH_STYLES["NOT PQ-ready"]
     return verdict_style(r)
 
@@ -1413,10 +1733,9 @@ def verdict_label(r):
 
 def verdict_text(r):
     t = Text(verdict_label(r), style=verdict_style(r))
-    if r.weak and r.opportunistic:
-        t.append(", weak crypto allowed (opportunistic)", style="bold yellow")
-    elif r.weak:
-        t.append(", weak crypto allowed!", style="bold red")
+    weak = weak_label(r)
+    if weak:
+        t.append(", " + weak[0], style=weak[1])
     return t
 
 
@@ -1466,7 +1785,7 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
         g.add_column(style="bold", no_wrap=True)
         g.add_column(overflow="fold")
         for k, v in rows:
-            g.add_row(k, v)
+            g.add_row(k, Text(v))  # not markup: values can contain [brackets]
         parts = [g]
         if excused:
             x = Table(box=box.SIMPLE_HEAD, header_style="bold yellow", expand=True)
@@ -1485,13 +1804,16 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
                 if reason.get("allowed"):
                     w.add_row(
                         Text(reason["item"], style="dim"),
-                        Text(f"{reason['why']} ({allowed_text(reason)})", style="dim"),
+                        Text(f"{weak_why(reason)} ({allowed_text(reason)})", style="dim"),
                         reason.get("rule") or "threshold",
                     )
                 else:
                     w.add_row(
-                        Text(reason["item"], style="red"),
-                        reason["why"],
+                        Text(
+                            reason["item"],
+                            style="yellow" if reason.get("order") == "last-resort" else "red",
+                        ),
+                        weak_why(reason),
                         reason.get("rule") or "threshold",
                     )
             parts.append(w)

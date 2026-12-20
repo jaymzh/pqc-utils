@@ -204,3 +204,98 @@ def test_cli_local_clients():
     )
     assert a.mode == "local-clients" and a.clients == "ssh,curl"
     assert a.user_config and a.strict_tls_certs
+
+
+def _order(res, item):
+    return {w["item"]: (w["order"], w["preferred_over"]) for w in res.weak_reasons}[item]
+
+
+def test_ssh_client_weak_preferred_vs_last_resort():
+    res = ssh_analyze(
+        ssh_cfg(
+            "mlkem768x25519-sha256,curve25519-sha256",
+            hostkey="ssh-ed25519,ssh-mldsa44-ed25519",
+        )
+    )
+    assert _order(res, "curve25519-sha256") == ("last-resort", None)
+    assert _order(res, "ssh-ed25519") == ("preferred", "ssh-mldsa44-ed25519")
+    assert res.weak_preferred() and not res.weak_last_resort()
+    assert scan.weak_label(res) == ("weak crypto preferred!", "bold red")
+
+
+def test_ssh_client_weak_only_last_resort():
+    res = ssh_analyze(
+        ssh_cfg(
+            "mlkem768x25519-sha256,curve25519-sha256",
+            hostkey="ssh-mldsa44-ed25519,ssh-ed25519,ssh-rsa",
+        )
+    )
+    # ssh-rsa after ssh-ed25519: both weak, so nothing better follows either
+    assert _order(res, "ssh-ed25519") == ("last-resort", None)
+    assert _order(res, "ssh-rsa") == ("last-resort", None)
+    assert res.weak_last_resort() and not res.weak_preferred()
+    assert scan.weak_label(res) == ("weak crypto allowed (last resort)", "bold yellow")
+
+
+def test_ssh_client_weak_ca_sigs_unordered():
+    cfg = ssh_cfg("mlkem768x25519-sha256")
+    cfg["casignaturealgorithms"] = "ssh-mldsa44-ed25519,ssh-ed25519"
+    res = ssh_analyze(cfg)
+    assert _order(res, "ssh-ed25519") == (None, None)
+    assert scan.weak_label(res) == ("weak crypto allowed!", "bold red")
+
+
+def test_ssh_client_weak_ranked_against_allowed(monkeypatch):
+    monkeypatch.setattr(scan, "POLICY", scan.WeakPolicy(allow_rules={"ecc-256": None}))
+    res = ssh_analyze(
+        ssh_cfg("mlkem768x25519-sha256", hostkey="ssh-rsa,ssh-ed25519", pubkey="ssh-ed25519")
+    )
+    # ssh-ed25519 is allowed, so it counts as the better option
+    assert _order(res, "ssh-rsa") == ("preferred", "ssh-ed25519")
+
+
+def test_tls_client_weak_order():
+    res = analyze(
+        versions=[0x0304, 0x0303, 0x0301],
+        groups=[0x0017, 0x11EC],
+        shares=[0x11EC],
+        sigalgs=[0x0201, 0x0804],
+        suites=[0x1302],
+    )
+    assert _order(res, "TLSv1.0") == ("last-resort", None)
+    # P-256 is listed first, but only the PQ group has a key share
+    assert _order(res, "secp256r1 (P-256)") == ("last-resort", None)
+    assert _order(res, "rsa_pkcs1_sha1") == ("preferred", "rsa_pss_rsae_sha256")
+    assert res.weak_preferred()
+
+
+def test_tls_client_weak_key_share_preferred():
+    res = analyze(
+        versions=[0x0304],
+        groups=[0x11EC, 0x001D],
+        shares=[0x001D],
+        sigalgs=[0x0805],
+        suites=[0x1302],
+    )
+    assert _order(res, "x25519") == ("preferred", scan.group_name("X25519MLKEM768"))
+
+
+def test_ssh_client_weak_only_option_is_not_last_resort():
+    res = ssh_analyze(ssh_cfg("curve25519-sha256"))
+    assert _order(res, "curve25519-sha256") == ("only", None)
+    assert scan.weak_label(res) == ("weak crypto allowed!", "bold red")
+
+
+def test_tls_client_rows_in_order():
+    res = analyze(
+        versions=[0x0304],
+        groups=[0x001D, 0x11EC, 0x0018],
+        shares=[0x11EC],
+        sigalgs=[0x0804, 0x0905],
+        suites=[0x1302, 0x1301],
+    )
+    rows = dict(scan.detail_rows(res))
+    # the group with a key share comes first
+    assert rows["groups"] == "X25519MLKEM768 > x25519 > secp384r1 (P-384)"
+    assert rows["sigalgs"] == "rsa_pss_rsae_sha256 > mldsa65"
+    assert rows["TLS 1.3 suites"] == "TLS_AES_256_GCM_SHA384 > TLS_AES_128_GCM_SHA256"
