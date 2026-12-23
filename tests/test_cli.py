@@ -1,6 +1,6 @@
 import pytest
 
-from pqc_utils import scan
+from pqc_utils import __version__, scan
 
 
 def parse(argv, config=None):
@@ -16,6 +16,46 @@ def test_mode_required(capsys):
 def test_unknown_mode():
     with pytest.raises(SystemExit):
         parse(["192.0.2.1"])
+
+
+def test_version(capsys):
+    scan.main(["version"])
+    assert capsys.readouterr().out == f"pqc-scan {__version__}\n"
+
+
+@pytest.fixture
+def broken_config(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text("not toml [")
+    monkeypatch.setattr(scan, "config_paths", lambda: [str(path)])
+
+
+def test_help_and_version_ignore_broken_config(broken_config, capsys):
+    scan.main(["version"])
+    assert capsys.readouterr().out == f"pqc-scan {__version__}\n"
+    scan.main(["help"])
+    help_text = capsys.readouterr().out
+    assert help_text.startswith("usage: pqc-scan")
+    for argv in (["--help"], ["host", "--help"]):
+        with pytest.raises(SystemExit) as e:
+            scan.main(argv)
+        assert e.value.code == 0
+        out = capsys.readouterr().out
+        assert out.startswith("usage: pqc-scan")
+        if argv == ["--help"]:
+            assert out == help_text
+
+
+def test_broken_config_still_fails_other_modes(broken_config):
+    with pytest.raises(SystemExit, match="config.toml"):
+        scan.main(["rules"])
+
+
+def test_explicit_config_is_used(tmp_path, capsys):
+    path = tmp_path / "c.toml"
+    path.write_text("[pqc-scan]\nrsa_min_bits = 4321\n")
+    scan.main(["rules", "--plain", "--config", str(path)])
+    assert "4321" in capsys.readouterr().out
 
 
 def test_host_mode():

@@ -42,6 +42,8 @@ try:
 except ImportError:  # fall back to plain text output
     HAVE_RICH = False
 
+from pqc_utils import __version__
+
 OPENSSL = "openssl"
 
 # --------------------------------------------------------------------------
@@ -2160,6 +2162,8 @@ MODES_EPILOG = """modes:
   local-clients  check this machine's TLS and SSH clients (pqc-scan local-clients --help)
   domain         check a zone's DNSSEC (pqc-scan domain --help)
   rules          list the weak-crypto rule IDs and thresholds
+  version        print the pqc-scan version
+  help           show this help message
 """
 
 
@@ -2371,6 +2375,20 @@ def build_parser(config=None):
         allow_abbrev=False,
     )
 
+    sub.add_parser(
+        "version",
+        help="print the pqc-scan version",
+        description="Print the pqc-scan version.",
+        allow_abbrev=False,
+    )
+
+    sub.add_parser(
+        "help",
+        help="show this help message",
+        description="Show the top-level help, same as pqc-scan --help.",
+        allow_abbrev=False,
+    )
+
     # Defaults on the top-level parser don't reach subcommand options.
     if config:
         for name, p in (("host", h), ("local-clients", lc), ("domain", dm), ("rules", rl)):
@@ -2379,10 +2397,17 @@ def build_parser(config=None):
 
 
 def main(argv=None):
-    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    pre.add_argument("--config")
-    known, _ = pre.parse_known_args(argv)
-    args = build_parser(load_config(known.config)).parse_args(argv)
+    # Parse without the config first, so that --help, help, version and usage
+    # errors work even if the config is broken. Then again with its defaults.
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.mode == "help":
+        parser.print_help()
+        return
+    if args.mode == "version":
+        print(f"pqc-scan {__version__}")
+        return
+    args = build_parser(load_config(args.config)).parse_args(argv)
     global POLICY, OPENSSL
     OPENSSL = args.openssl
     POLICY = policy_from_args(args)
