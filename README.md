@@ -16,6 +16,8 @@ signatures, and whether it still accepts weak cryptography:
 | `pqc-scan local-clients` | this machine's TLS and SSH clients, as configured |
 | `pqc-scan domain <zone>` | a zone's DNSSEC |
 | `pqc-scan rules` | lists the weak-crypto rules and the current settings |
+| `pqc-scan version` | prints the version |
+| `pqc-scan help` | shows the help, same as `--help` |
 
 ## Overview
 
