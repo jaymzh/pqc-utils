@@ -58,6 +58,10 @@
 # up as a failed login in the server's logs.
 # ssh_auth_probe = true
 
+# Report whether each SSH service allows password/keyboard-interactive auth or
+# is key-only (requires ssh_auth_probe = true).
+# ssh_auth_methods = false
+
 # Services where weak crypto and fallbacks are expected, such as MX-to-MX SMTP
 # on port 25, where the alternative is usually plaintext. Ports or service
 # names, as shown in the Service column ("smtp" is port 25, not 587). They're

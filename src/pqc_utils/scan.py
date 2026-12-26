@@ -466,6 +466,7 @@ class Result:
     notes: list = field(default_factory=list)
     error: str = ""
     cnsa2: dict | None = None  # {"compliant": bool, "gaps": [...]}
+    ssh_auth: dict | None = None  # {"methods": [...]|None, "key_only": bool|None, ...}
 
     def add_weak(self, item, why, rule=None, alg=None):
         """Record a weak item. Returns True if it counts (isn't allowed by config)."""
@@ -1027,13 +1028,25 @@ def ssh_rsa_host_key_bits(host, port, timeout):
     return None
 
 
-def ssh_user_auth_algs(host, port, timeout):
-    """Return the server-sig-algs list (accepted user-key algorithms), or None.
+def parse_ssh_auth_probe(stderr):
+    """Parse server-sig-algs and advertised auth methods from `ssh -vvv` stderr.
 
-    The list is sent in SSH_MSG_EXT_INFO, after encryption starts, so we let
-    the local OpenSSH client do the key exchange and read its debug output.
-    The client then tries "none" auth and is refused; the server will log a
-    failed login for the probe user.
+    Returns (sig_algs, auth_methods), each a list of strings or None.
+    """
+    algs_m = re.findall(r"server-sig-algs=<([^>]*)>", stderr)
+    algs = [a for a in algs_m[-1].split(",") if a] if algs_m else None
+    meth_m = re.findall(r"Authentications that can continue:\s*([^\r\n]+)", stderr)
+    methods = [m.strip() for m in meth_m[-1].split(",") if m.strip()] if meth_m else None
+    return algs, methods
+
+
+def ssh_auth_probe(host, port, timeout):
+    """Return (server-sig-algs, auth_methods) via the local OpenSSH client.
+
+    Both come from a single `ssh -vvv` run with PreferredAuthentications=none:
+    server-sig-algs arrives in SSH_MSG_EXT_INFO after encryption starts, and
+    the server's refusal lists the authentication methods that can continue.
+    The server will log a failed login for the probe user.
     """
     cmd = [
         "ssh", "-vvv", "-p", str(port),
@@ -1056,9 +1069,54 @@ def ssh_user_auth_algs(host, port, timeout):
             timeout=timeout * 2,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return None
-    m = re.findall(r"server-sig-algs=<([^>]*)>", p.stderr)
-    return [a for a in m[-1].split(",") if a] if m else None
+        return None, None
+    return parse_ssh_auth_probe(p.stderr)
+
+
+def ssh_user_auth_algs(host, port, timeout):
+    """Return the server-sig-algs list (accepted user-key algorithms), or None."""
+    return ssh_auth_probe(host, port, timeout)[0]
+
+
+def check_ssh_auth(res, auth_probe=True):
+    """Classify an SSH server's advertised authentication methods."""
+    if res.protocol != "ssh" or res.verdict in ("ERROR", "UNKNOWN", "CLOSED", "FILTERED"):
+        return
+    methods = res.details.get("auth_methods")
+    if methods is None:
+        res.ssh_auth = {
+            "methods": None,
+            "key_only": None,
+            "password_allowed": None,
+            "status": "unknown",
+        }
+        if not auth_probe:
+            res.notes.append("SSH auth methods not checked (--no-ssh-auth-probe)")
+        return
+    has_pw = "password" in methods
+    has_kbd = "keyboard-interactive" in methods
+    password_allowed = has_pw or has_kbd
+    key_only = (
+        bool(methods) and "publickey" in methods and not password_allowed and "none" not in methods
+    )
+    if "none" in methods:
+        status = "no auth!"
+    elif has_pw and has_kbd:
+        status = "password + kbd-interactive"
+    elif has_pw:
+        status = "password allowed"
+    elif has_kbd:
+        status = "kbd-interactive allowed"
+    elif key_only:
+        status = "key-only"
+    else:
+        status = ", ".join(methods) if methods else "none"
+    res.ssh_auth = {
+        "methods": methods,
+        "key_only": key_only,
+        "password_allowed": password_allowed,
+        "status": status,
+    }
 
 
 def probe_ssh(res, host, port, timeout, auth_probe=True):
@@ -1072,7 +1130,10 @@ def probe_ssh(res, host, port, timeout, auth_probe=True):
     d["hostkey"] = k["hostkey"]
     d["pq_hostkey"] = [a for a in k["hostkey"] if ssh_is_pq_hostkey(a)]
     d["classical_hostkey"] = [a for a in k["hostkey"] if not ssh_is_pq_hostkey(a)]
-    d["user_auth_algs"] = ssh_user_auth_algs(host, port, timeout) if auth_probe else None
+    if auth_probe:
+        d["user_auth_algs"], d["auth_methods"] = ssh_auth_probe(host, port, timeout)
+    else:
+        d["user_auth_algs"], d["auth_methods"] = None, None
     ua = d["user_auth_algs"] or []
     d["pq_user_auth_algs"] = [x for x in ua if ssh_is_pq_hostkey(x)]
     d["classical_user_auth_algs"] = [x for x in ua if not ssh_is_pq_hostkey(x)]
@@ -1406,6 +1467,8 @@ def scan_service(host, port, args, local_groups, local_sigalgs=None):
     res = _scan_service(host, port, args, local_groups, local_sigalgs)
     if args.cnsa2:
         check_cnsa2(res)
+    if getattr(args, "ssh_auth_methods", False):
+        check_ssh_auth(res, auth_probe=args.ssh_auth_probe)
     return res
 
 
@@ -1563,6 +1626,12 @@ def detail_rows(r):
             ),
             ("ciphers", d.get("ciphers")),
             ("MACs", d.get("macs")),
+            (
+                "auth methods",
+                d.get("auth_methods")
+                if d.get("auth_methods") is not None
+                else ("(unknown)" if r.ssh_auth is not None else None),
+            ),
             ("strict kex", d.get("strict_kex")),
         ]
     elif d.get("versions"):
@@ -1640,6 +1709,16 @@ def render_plain(results, verbose, color, view=HOST_VIEW):
         if r.cnsa2 is not None:
             ok = r.cnsa2["compliant"]
             head += "; CNSA 2.0 " + c("32" if ok else "31", "compliant" if ok else "not compliant")
+        if r.ssh_auth is not None:
+            st = r.ssh_auth["status"]
+            if st == "unknown":
+                head += "; SSH auth: " + c("2", st)
+            elif r.ssh_auth["key_only"]:
+                head += "; SSH auth: " + c("32", st)
+            elif r.ssh_auth["password_allowed"] or st == "no auth!":
+                head += "; SSH auth: " + c("1;31", st)
+            else:
+                head += "; SSH auth: " + c("1;33", st)
         print(f"  {view.label(r):<40} {head}")
         if not verbose:
             continue
@@ -1751,6 +1830,9 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
     cnsa = any(r.cnsa2 is not None for r in results)
     if cnsa:
         t.add_column("CNSA 2.0", no_wrap=True)
+    ssh_auth_col = any(r.ssh_auth is not None for r in results)
+    if ssh_auth_col:
+        t.add_column("SSH auth", no_wrap=True)
     notes_col = verbose and any(r.notes or r.error for r in results)
     if verbose:
         t.add_column("Weak crypto", style="red", overflow="fold")
@@ -1768,6 +1850,17 @@ def render_rich(console, title, results, verbose, view=HOST_VIEW):
                 cells.append(Text("compliant", style="bold green"))
             else:
                 cells.append(Text("not compliant", style="red"))
+        if ssh_auth_col:
+            if r.ssh_auth is None:
+                cells.append(Text("-", style="dim"))
+            elif r.ssh_auth["status"] == "unknown":
+                cells.append(Text("unknown", style="dim"))
+            elif r.ssh_auth["key_only"]:
+                cells.append(Text(r.ssh_auth["status"], style="bold green"))
+            elif r.ssh_auth["password_allowed"] or r.ssh_auth["status"] == "no auth!":
+                cells.append(Text(r.ssh_auth["status"], style="bold red"))
+            else:
+                cells.append(Text(r.ssh_auth["status"], style="yellow"))
         if verbose:
             cells.append(", ".join(r.weak_items()))
         if notes_col:
@@ -1896,6 +1989,7 @@ CONFIG_KEYS = {
     "timeout": (int, float),
     "jobs": int,
     "ssh_auth_probe": bool,
+    "ssh_auth_methods": bool,
     "color": bool,
     "plain": bool,
     "openssl": str,
@@ -1934,6 +2028,7 @@ MODE_CONFIG_KEYS = {
         "timeout",
         "jobs",
         "ssh_auth_probe",
+        "ssh_auth_methods",
         "include_plaintext_ports",
         "opportunistic_services",
     },
@@ -2315,6 +2410,13 @@ def build_parser(config=None):
         default=True,
         help="run the local ssh client to read the user-key algorithms sshd accepts "
         "(it shows up as a failed login in the server's logs)",
+    )
+    h.add_argument(
+        "--ssh-auth-methods",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="report whether SSH allows password/keyboard-interactive auth or is key-only "
+        "(requires --ssh-auth-probe)",
     )
     lc = sub.add_parser(
         "local-clients",

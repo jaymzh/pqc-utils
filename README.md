@@ -109,7 +109,8 @@ These are flagged by default. Each category has a rule ID, which you can allow
   Sieve, MySQL, Postgres and others. The key exchange groups, versions and
   cipher suites the server accepts, and its certificates.
 * **SSH:** key exchange, host keys, accepted user-key algorithms, ciphers and
-  MACs.
+  MACs. Pass `--ssh-auth-methods` to also report whether the server is
+  `key-only` or allows `password` / `keyboard-interactive` authentication.
 
 Services on unknown ports are identified from what the server sends first.
 Ports expected to be plaintext, like 80, are skipped unless you pass
@@ -246,7 +247,9 @@ service, client or zone. Each object includes:
   `prefers`, `client` or `only` (nothing better accepted); and the server's
   preference as tiers in `tls13_group_order`, `tls13_suite_order` and
   `tls12_group_order`, e.g. `[["X25519MLKEM768"], ["x25519", "secp256r1"]]`
-* `details`, `notes`, `error` and `cnsa2`
+* `details`, `notes`, `error`, `cnsa2` and `ssh_auth` (when `--ssh-auth-methods`
+  is set; `details.auth_methods` also lists the advertised SSH auth methods
+  whenever `--ssh-auth-probe` runs)
 
 Exceptions never change `verdict`: an exempt zone is still `NOT PQ-ready`, with
 `"pq_exempt": true`.

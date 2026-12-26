@@ -68,6 +68,20 @@ def test_host_mode():
         True,
     )
     assert a.strict_tls_certs is False and a.ssh_auth_probe is True
+    assert a.ssh_auth_methods is False
+
+
+def test_ssh_auth_methods_cli_and_config():
+    assert parse(["host", "example.com", "--ssh-auth-methods"]).ssh_auth_methods is True
+    assert (
+        parse(["host", "example.com"], config={"ssh_auth_methods": True}).ssh_auth_methods is True
+    )
+    assert (
+        parse(
+            ["host", "example.com", "--no-ssh-auth-methods"], config={"ssh_auth_methods": True}
+        ).ssh_auth_methods
+        is False
+    )
 
 
 def test_host_needs_target():

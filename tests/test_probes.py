@@ -140,10 +140,10 @@ def kexinit_packet(kex, hostkey, ciphers, macs):
 
 @pytest.fixture
 def user_auth(monkeypatch):
-    """Stub out the ssh-client probe for server-sig-algs."""
-    state = {"algs": ["ssh-mldsa44-ed25519"]}
+    """Stub out the ssh-client probe for server-sig-algs and auth methods."""
+    state = {"algs": ["ssh-mldsa44-ed25519"], "methods": ["publickey"]}
     state["rsa_bits"] = 4096
-    monkeypatch.setattr(scan, "ssh_user_auth_algs", lambda *a: state["algs"])
+    monkeypatch.setattr(scan, "ssh_auth_probe", lambda *a: (state["algs"], state["methods"]))
     monkeypatch.setattr(scan, "ssh_rsa_host_key_bits", lambda *a: state["rsa_bits"])
     return state
 
@@ -557,3 +557,84 @@ def test_tls12_groups_with_p384_certificate(prefer, weak):
     assert ("TLS 1.2 ECDHE" in res.weak_items()) is weak
     assert res.details["server_choice"].get("TLS 1.2 groups") == ("client" if weak else None)
     assert "secp384r1" in res.details["tls12_groups"]
+
+
+def test_parse_ssh_auth_probe():
+    stderr = (
+        "debug1: kex_ext_info_client_parse: server-sig-algs=<ssh-mldsa44-ed25519>\n"
+        "debug1: kex_ext_info_client_parse: server-sig-algs=<ssh-mldsa44-ed25519,rsa-sha2-512>\n"
+        "debug1: Authentications that can continue: publickey,password\n"
+    )
+    algs, methods = scan.parse_ssh_auth_probe(stderr)
+    assert algs == ["ssh-mldsa44-ed25519", "rsa-sha2-512"]
+    assert methods == ["publickey", "password"]
+    assert scan.parse_ssh_auth_probe("nothing here\n") == (None, None)
+
+
+@pytest.mark.parametrize(
+    "methods, key_only, pw_allowed, status",
+    [
+        (["publickey"], True, False, "key-only"),
+        (["publickey", "gssapi-with-mic"], True, False, "key-only"),
+        (["publickey", "password"], False, True, "password allowed"),
+        (["publickey", "keyboard-interactive"], False, True, "kbd-interactive allowed"),
+        (
+            ["publickey", "password", "keyboard-interactive"],
+            False,
+            True,
+            "password + kbd-interactive",
+        ),
+        (["none", "publickey"], False, False, "no auth!"),
+        (["gssapi-with-mic"], False, False, "gssapi-with-mic"),
+        (None, None, None, "unknown"),
+    ],
+)
+def test_check_ssh_auth(methods, key_only, pw_allowed, status):
+    res = scan.Result(port=22, service="ssh", protocol="ssh", verdict="PQ-hardened")
+    res.details["auth_methods"] = methods
+    scan.check_ssh_auth(res)
+    assert res.ssh_auth == {
+        "methods": methods,
+        "key_only": key_only,
+        "password_allowed": pw_allowed,
+        "status": status,
+    }
+
+
+def test_check_ssh_auth_skips_non_ssh_and_notes_disabled_probe():
+    tls = scan.Result(port=443, service="https", protocol="tls", verdict="PQ-ready")
+    scan.check_ssh_auth(tls)
+    assert tls.ssh_auth is None
+
+    ssh = scan.Result(port=22, service="ssh", protocol="ssh", verdict="PQ-hardened")
+    ssh.details["auth_methods"] = None
+    scan.check_ssh_auth(ssh, auth_probe=False)
+    assert ssh.ssh_auth["status"] == "unknown"
+    assert any("--no-ssh-auth-probe" in n for n in ssh.notes)
+
+
+def test_ssh_auth_rendering(capsys):
+    r_key = scan.Result(port=22, service="ssh", protocol="ssh", verdict="PQ-hardened")
+    r_key.details = {"auth_methods": ["publickey"]}
+    scan.check_ssh_auth(r_key)
+
+    r_pw = scan.Result(port=2222, service="ssh-alt", protocol="ssh", verdict="PQ-ready")
+    r_pw.details = {"auth_methods": ["publickey", "password"]}
+    scan.check_ssh_auth(r_pw)
+
+    r_tls = scan.Result(port=443, service="https", protocol="tls", verdict="PQ-ready")
+
+    assert ("auth methods", "publickey") in scan.detail_rows(r_key)
+    assert ("auth methods", "publickey, password") in scan.detail_rows(r_pw)
+
+    scan.render_plain([r_key, r_pw, r_tls], verbose=False, color=False)
+    plain = capsys.readouterr().out
+    assert "SSH auth: key-only" in plain
+    assert "SSH auth: password allowed" in plain
+
+    console = scan.Console(width=150, record=True, file=io.StringIO())
+    scan.render_rich(console, "t", [r_key, r_pw, r_tls], verbose=False)
+    rich_out = console.export_text()
+    assert "SSH auth" in rich_out
+    assert "key-only" in rich_out
+    assert "password allowed" in rich_out
